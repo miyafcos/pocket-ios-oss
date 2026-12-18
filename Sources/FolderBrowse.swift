@@ -74,6 +74,7 @@ enum FolderRows {
 }
 @MainActor @Observable final class FolderBrowser {
     private(set) var listing: FolderListing?
+    private(set) var parent: String?
     private(set) var failure: String?
     private(set) var loading = false
     let base: String
@@ -87,12 +88,25 @@ enum FolderRows {
         loading = true; defer { loading = false }
         do {
             let (data, status) = try await FileFetch.get("file/list", path: path, base: base, session: session)
-            guard status == 200 else { failure = FileFault.message(data, status: status); return }
+            guard !Task.isCancelled else { return }
+            guard status == 200 else {
+                let code = FileFault.code(data) ?? ""
+                if [401, 403, 404, 410].contains(status) || ["fileDenied", "fileNotFound", "notADirectory"].contains(code) {
+                    listing = nil
+                }
+                fail(FileFault.message(data, status: status))
+                return
+            }
             listing = try JSONDecoder().decode(FolderListing.self, from: data)
+            parent = listing?.parent
             failure = nil
         } catch {
-            failure = "フォルダの中身を取れませんでした。" + error.localizedDescription
+            guard !Task.isCancelled, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+            fail("フォルダの中身を取れませんでした。" + error.localizedDescription)
         }
+    }
+    private func fail(_ message: String) {
+        failure = listing == nil ? message : "更新できませんでした。前回の一覧を表示しています。"
     }
 }
 struct FolderStep: Hashable, Sendable {
@@ -131,6 +145,23 @@ struct FolderScreen: View {
 
     var body: some View {
         List {
+            if let browser, let failure = browser.failure {
+                if browser.listing == nil {
+                    ContentUnavailableView("開けませんでした", systemImage: "folder.badge.questionmark",
+                                           description: Text(failure))
+                        .accessibilityIdentifier("folder.error")
+                    if let parent = browser.parent {
+                        folderLink(FolderStep(path: parent, name: FileOpen.name(parent))) {
+                            Label("上のフォルダ", systemImage: "arrow.up.left").font(.callout)
+                        }.accessibilityIdentifier("folder.up")
+                    }
+                } else {
+                    Text(failure).font(.callout).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("folder.stale")
+                }
+                Button("再読み込み") { Task { await browser.load() } }
+                    .disabled(browser.loading).accessibilityIdentifier("folder.retry")
+            }
             if let listing = browser?.listing {
                 let rows = FolderRows.arrange(listing.entries, order: order, query: query)
                 Section {
@@ -154,11 +185,7 @@ struct FolderScreen: View {
                 } footer: {
                     footer(listing, shown: rows.count)
                 }
-            } else if let failure = browser?.failure {
-                ContentUnavailableView("開けませんでした", systemImage: "folder.badge.questionmark",
-                                       description: Text(failure))
-                    .accessibilityIdentifier("folder.error")
-            } else {
+            } else if browser?.failure == nil {
                 HStack(spacing: 8) { ProgressView(); Text("読み込んでいます").foregroundStyle(.secondary) }
             }
         }

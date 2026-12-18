@@ -76,6 +76,8 @@ struct PCMacSeatsPayload: Codable, Sendable, Equatable {
     var mac: Pressure? = nil
     var seats: [Seat]? = nil
     var errors: [String]? = nil
+    var collectionFailed: Bool { errors?.contains("collectionFailed") == true }
+    var hasCollection: Bool { MirrorTime.date(generatedAt) != nil }
 
     struct Pressure: Codable, Sendable, Equatable {
         var memFreePct: Double? = nil
@@ -337,9 +339,10 @@ enum PCStatusRules {
     static func showsPeer(relay: PCReadOutcome, peer: PCReadOutcome) -> Bool {
         relay.usesPastSnapshot && peer == .read
     }
-    static func errorMessages(_ errors: [String]?) -> [String] {
+    static func errorMessages(_ errors: [String]?, hasCollection: Bool = true) -> [String] {
         if (errors ?? []).contains("notCollected") { return ["まだ集めていません"] }
-        let messages = ["notCollected": "まだ集めていません", "collectionFailed": "集め直しに失敗しました (前回の結果)",
+        let failed = hasCollection ? "集め直しに失敗しました (前回の結果)" : "席を集められませんでした"
+        let messages = ["notCollected": "まだ集めていません", "collectionFailed": failed,
                         "seatsTruncated": "60 席まで出しています", "seatReadFailed": "読めない記録がありました"]
         var seen = Set<String>()
         return (errors ?? []).compactMap { code in
@@ -347,9 +350,15 @@ enum PCStatusRules {
             return message
         }
     }
+    static func macErrors(_ payload: PCMacSeatsPayload) -> [String] {
+        errorMessages(payload.errors, hasCollection: payload.hasCollection)
+    }
     static func macSeatsNotice(_ payload: PCMacSeatsPayload) -> String? {
         guard !(payload.errors ?? []).contains("notCollected") else { return nil }
         guard let seats = payload.seats else { return "席の一覧は不明です" }
+        if seats.isEmpty && payload.collectionFailed {
+            return payload.hasCollection ? "前回は動いている席がありませんでした" : "席の一覧は不明です"
+        }
         return seats.isEmpty ? "動いている席はありません" : nil
     }
     static func seatName(_ seat: PCMacSeatsPayload.Seat) -> String {
@@ -371,6 +380,7 @@ enum PCStatusRules {
     }
     static func seat(_ seat: PCMacSeatsPayload.Seat, payload: PCMacSeatsPayload, snapshotAt: Date?,
                      stale: Bool, now: Date, timeZone: TimeZone = .current) -> PCStatusLabel {
+        let stale = stale || payload.collectionFailed
         var text: String
         var tone: PCStatusTone = .neutral
         switch seat.state {

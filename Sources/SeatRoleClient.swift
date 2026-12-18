@@ -3,7 +3,16 @@ import Foundation
 struct SeatRoleClient: Sendable {
     let base: String
     let session: URLSession
+    var dryRun = TalkLaunch.dryRun
     func set(tabID: String, role: SeatRole?) async throws {
+        if dryRun {
+            // Keep the activity fixture's delayed success and rollback entirely in process.
+            guard PocketStub.activityActive else { return }
+            try await Task.sleep(for: .seconds(PocketStub.postDelay))
+            if TalkLaunch.argument("-PocketStubRoleFailure") == "YES" { throw ClientError.http(500) }
+            ActivityStubFixture.roles.withLock { $0[tabID] = role?.rawValue }
+            return
+        }
         var request = try TalkReadClient(base: base, session: session).request("seat/role")
         request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: [

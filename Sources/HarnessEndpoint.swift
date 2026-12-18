@@ -1,17 +1,18 @@
 import SwiftUI
 
-/// Where the harness screens talk to.
-///
-/// The harness runs on the Mac mini, and the Mac mini now serves its routes itself
-/// (pocket-relay, the same paths and answers as the pocket server's). Reaching it
-/// there instead of through Windows is what keeps the harness usable while Windows
-/// is off. The pocket server's own address still works here, for going back.
 enum HarnessEndpoint {
     static let defaultBase = ""
+    static let missingMessage = "設定でハーネスの接続先を登録してください。"
+
+    struct MissingConfiguration: LocalizedError {
+        var errorDescription: String? { HarnessEndpoint.missingMessage }
+    }
+
     static let key = "harness.baseURL"
 
     /// The saved base, or the default when nothing valid is saved.
     static func base(defaults: UserDefaults = .standard) -> String {
+        if PocketStub.active { return PCStubFixture.relayBase }
         guard let saved = defaults.string(forKey: key),
               let url = try? APIClient(base: saved).baseURL else { return defaultBase }
         return url.absoluteString
@@ -20,16 +21,12 @@ enum HarnessEndpoint {
     /// Validate and keep a new base; returns it in its normalized form.
     @discardableResult
     static func set(_ candidate: String, defaults: UserDefaults = .standard) throws -> String {
-        if candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        guard !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             defaults.removeObject(forKey: key)
             return defaultBase
         }
         let normalized = try APIClient(base: candidate).baseURL.absoluteString
-        if normalized == defaultBase {
-            defaults.removeObject(forKey: key)
-        } else {
-            defaults.set(normalized, forKey: key)
-        }
+        defaults.set(normalized, forKey: key)
         return normalized
     }
 }
@@ -45,7 +42,9 @@ struct HarnessSettingsSection: View {
                 .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .accessibilityIdentifier("harness.settings.base")
             Button("保存") { save(draft) }.accessibilityIdentifier("harness.settings.save")
-            Button("既定に戻す") { save(HarnessEndpoint.defaultBase) }.accessibilityIdentifier("harness.settings.reset")
+            Button("接続先を解除") { save(HarnessEndpoint.defaultBase) }.accessibilityIdentifier("harness.settings.reset")
+            Text("利用するハーネスのHTTPS URLを登録してください。未設定の間は接続しません。")
+                .font(.footnote).foregroundStyle(.secondary)
             if let error { Text(error).font(.footnote).foregroundStyle(.secondary) }
         }
         .onAppear { draft = HarnessEndpoint.base() }

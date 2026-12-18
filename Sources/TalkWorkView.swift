@@ -6,36 +6,29 @@ private let talkWorkIndent = PocketType.talkMark + PocketLayout.gap
 struct TalkLiveWork: View {
     let work: TalkWork
     var sending = false
-    @AppStorage("talk.work.expanded") private var expanded = false
+
+    // The phone only needs to show that the seat is busy: a spinner, plain words
+    // and the clock. Tool names and the step log were noise (owner, 2026-12-11).
+    private func words(at now: Date) -> String {
+        if sending { return TalkWork.headline(sending: true) }
+        if work.stalled(at: now) { return "しばらく変化がありません" }
+        return TalkWork.headline()
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                Button {
-                    withAnimation(.easeOut(duration: 0.18)) { expanded.toggle() }
-                } label: {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(work.headline(at: context.date, sending: sending))
-                            .font(PocketType.meta).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.tail)
-                        Spacer(minLength: 8)
-                        Text(HermesWork.duration(work.elapsed(at: context.date)))
-                            .font(PocketType.small.monospacedDigit()).foregroundStyle(.tertiary)
-                        Image(systemName: "chevron.down")
-                            .font(PocketType.small).foregroundStyle(.tertiary)
-                            .rotationEffect(.degrees(expanded ? 180 : 0))
-                    }
-                    .padding(.vertical, 6)
-                    .frame(maxHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("talk.working")
-                .accessibilityLabel(work.headline(at: context.date, sending: sending))
-                .accessibilityHint(expanded ? "作業の記録を閉じます" : "作業の記録を開きます")
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(words(at: context.date))
+                    .font(PocketType.meta).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 8)
+                Text(HermesWork.duration(work.elapsed(at: context.date)))
+                    .font(PocketType.small.monospacedDigit()).foregroundStyle(.tertiary)
             }
-            if expanded { TalkWorkLog(work: work, live: true) }
+            .padding(.vertical, 6)
+            .frame(maxHeight: 44)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("talk.working")
         }
         .padding(.leading, talkWorkIndent)
     }

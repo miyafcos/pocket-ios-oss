@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 
 enum TalkLinks {
     static func fileURL(_ path: String, base: String) -> URL? {
@@ -50,5 +50,35 @@ enum TalkLinks {
             }
         }
         return value
+    }
+}
+
+/// Observe the saved routes at the text that needs them. Most rows (and table
+/// cells) do not contain a URL and need no subscription or machine lookup.
+struct TalkLinkedText<Content: View>: View {
+    let text: String
+    let markdown: Bool
+    let content: (AttributedString) -> Content
+
+    var body: some View {
+        if text.contains("://") {
+            Routed(text: text, markdown: markdown, content: content)
+        } else {
+            content(TalkRenderCache.shared.inline(text, markdown: markdown, machines: []))
+        }
+    }
+
+    private struct Routed: View {
+        let text: String
+        let markdown: Bool
+        let content: (AttributedString) -> Content
+        @AppStorage("pocket.machines") private var saved: Data?
+
+        var body: some View {
+            // Always start from the message. A previous hub URL cannot identify
+            // its source PC after that machine has changed or been removed.
+            let machines = SavedMachineLists.shared.machines(from: saved)
+            content(TalkRenderCache.shared.inline(text, markdown: markdown, machines: machines))
+        }
     }
 }

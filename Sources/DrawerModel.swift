@@ -58,12 +58,13 @@ struct DrawerWorkspace: Identifiable {
 
         // Only an immediate, present parent in this workspace can fold a seat.
         // A remote/missing parent or a stale rootTabId must not hide the seat.
+        // A stopped parent still has its own row, so its workers fold under it
+        // and stay one tap away (2026-12-10).
         func rootID(_ seat: ConversationSeat) -> String {
             var current = seat
             var visited = Set<String>([seat.id])
             while let parent = current.tab.parentTabId, let next = local[parent],
-                  next.tab.lifecycle != "declared", next.tab.lifecycle != "closed",
-                  next.tab.processStatusReason != "no_live_pty_session" {
+                  next.tab.lifecycle != "declared", next.tab.lifecycle != "closed" {
                 guard visited.insert(next.id).inserted else { return seat.id }
                 current = next
             }
@@ -78,10 +79,12 @@ struct DrawerWorkspace: Identifiable {
 
     var workingCount: Int { seats.filter(\.working).count }
     var attentionCount: Int { seats.filter(\.needsAttention).count }
+    var reviewCount: Int { seats.filter(\.needsReview).count }
     var headingLabels: [String] {
         var result: [String] = []
         if workingCount > 0 { result.append("作業中 \(workingCount)") }
         if attentionCount > 0 { result.append("返事待ち \(attentionCount)") }
+        if reviewCount > 0 { result.append("要確認 \(reviewCount)") }
         return result.isEmpty ? ["動きなし"] : result
     }
     var filesLabel: String { "資料 \(files.count) (HTML・MD)" }
@@ -94,7 +97,10 @@ struct DrawerRoot: Identifiable {
     var disclosureID: String { seat.id }
     var childSummary: String {
         let working = children.filter(\.working)
-        let prefix = "子 \(children.count) 席"
+        let waiting = children.filter(\.needsAttention).count
+        let review = children.filter(\.needsReview).count
+        let prefix = "子 \(children.count) 席" + (waiting > 0 ? " · 返事待ち \(waiting)" : "")
+            + (review > 0 ? " · 要確認 \(review)" : "")
         guard !working.isEmpty else { return prefix + " · 作業中なし" }
         let oldest = working.compactMap(\.startedAt).filter(\.isFinite).min()
         return prefix + " · 作業中 \(working.count) · 最長 "
@@ -110,14 +116,34 @@ struct DrawerSearchResult: Identifiable {
 }
 
 enum DrawerSeatState: Equatable {
-    case working, attention, idle
+    case working, attention, review, idle
     init(_ seat: ConversationSeat) {
-        self = seat.working ? .working : seat.needsAttention ? .attention : .idle
+        self = seat.working ? .working : seat.needsAttention ? .attention : seat.needsReview ? .review : .idle
     }
     static func label(_ seat: ConversationSeat) -> String {
         if seat.working { return "作業中… " + ActivityTime.elapsed(from: seat.startedAt, now: seat.now) }
-        if seat.needsAttention { return "返事待ち" }
+        if seat.needsAction { return seat.attentionLabel }
+        if seat.state == .unobserved { return "未観測" }
+        if seat.state == .stopped { return "停止" }
         return ActivityTime.ago(from: seat.lastAt, now: seat.now)
+    }
+}
+
+struct DrawerPanelState {
+    var query = ""
+    var expandedFiles: Set<String> = []
+    var disclosure: DrawerDisclosure
+    private(set) var scope: String
+    init(scope: String) {
+        self.scope = scope
+        disclosure = DrawerDisclosure(scope: scope)
+    }
+    mutating func changeScope(_ next: String) {
+        guard scope != next else { return }
+        self = DrawerPanelState(scope: next)
+    }
+    func snapshot(visible: Bool, make: () -> DrawerSnapshot) -> DrawerSnapshot? {
+        visible ? make() : nil
     }
 }
 

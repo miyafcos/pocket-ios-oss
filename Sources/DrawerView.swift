@@ -5,11 +5,18 @@ struct DrawerView: View {
     @Bindable var store: PocketStore
     let close: () -> Void
     let navigate: (Destination) -> Void
-    @State private var query = ""
-    @State private var disclosure: DrawerDisclosure
-    @State private var expandedFiles: Set<String> = []
+    @State private var panel: DrawerPanelState
     @State private var scrolling = false
     @State private var clock = Date()
+    private struct Listing {
+        let model: DrawerSnapshot
+        let results: [DrawerSearchResult]?
+        let error: String?
+    }
+    @State private var frozen: Listing?
+    private enum Exposure { case hidden, partial, open }
+    private var scope: String { store.base + (TalkLaunch.argument("-PocketDrawerPreferenceScope") ?? "") }
+    @State private var visible = false
     @State private var presented = false
     @GestureState private var touching = false
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -22,24 +29,64 @@ struct DrawerView: View {
         self.navigate = navigate
         // UI tests use an isolated namespace, without changing production defaults.
         let scope = store.base + (TalkLaunch.argument("-PocketDrawerPreferenceScope") ?? "")
-        _disclosure = State(initialValue: DrawerDisclosure(scope: scope))
+        _panel = State(initialValue: DrawerPanelState(scope: scope))
     }
 
     var body: some View {
-        let model = DrawerSnapshot(store.overview, snapshot: store.conversationSnapshot(at: clock))
-        VStack(spacing: 0) {
+        // Keep the same ScrollView mounted offscreen without reading live lists or filtering.
+        let listing = panel.snapshot(visible: visible && panel.scope == scope) {
+            DrawerSnapshot(store.overview, snapshot: store.conversationSnapshot(at: clock))
+        }.map { model in
+            let searching = !panel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return Listing(model: model, results: searching ? model.search(panel.query) : nil, error: store.overviewError)
+        } ?? frozen
+        ZStack {
+            if panel.scope == scope, let listing {
+                contents(listing)
+            } else {
+                Color.clear
+            }
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("drawer.panel")
+        .accessibilityHidden(!presented)
+        .onGeometryChange(for: Exposure.self) { geometry in
+            let edge = geometry.frame(in: .global).maxX
+            return edge <= 0.5 ? .hidden : edge >= geometry.size.width - 0.5 ? .open : .partial
+        } action: { exposure in
+            if visible && exposure == .hidden && panel.scope == scope { frozen = listing }
+            if !visible && exposure != .hidden { clock = Date(); frozen = nil }
+            visible = exposure != .hidden
+            presented = exposure == .open
+            if !presented { scrolling = false; store.setListInteracting(false) }
+        }
+        .task(id: visible) {
+            guard visible else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                clock = Date()
+            }
+        }
+        .onChange(of: scope) { _, next in frozen = nil; panel.changeScope(next) }
+        .onDisappear { store.setListInteracting(false) }
+        .modifier(SeatClosePresentation(store: store, source: .drawer, isVisible: presented))
+    }
+
+    private func contents(_ listing: Listing) -> some View {
+        let model = listing.model
+        return VStack(spacing: 0) {
             top
             shortcuts
             ScrollView {
                 LazyVStack(spacing: 10) {
-                    if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if listing.results == nil {
                         ForEach(model.workspaces) { workspace in workspaceSection(workspace) }
                         if model.workspaces.isEmpty {
                             Text("席の一覧はまだありません").font(.footnote).foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading).padding()
                         }
-                    } else {
-                        let results = model.search(query)
+                    } else if let results = listing.results {
                         ForEach(results) { result in
                             seatRow(result.seat, workspaceName: result.workspaceName,
                                     identifier: "drawer.search.seat.\(result.id)")
@@ -50,7 +97,7 @@ struct DrawerView: View {
                                 .accessibilityIdentifier("drawer.search.empty")
                         }
                     }
-                    if let error = store.overviewError {
+                    if let error = listing.error {
                         Text(error).font(.footnote).foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 10)
                     }
@@ -65,43 +112,23 @@ struct DrawerView: View {
             .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touching) { _, value, _ in value = true })
             .onChange(of: touching) { _, value in store.setListInteracting(value || scrolling) }
         }
-        .background(Color(uiColor: .systemGroupedBackground))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("drawer.panel")
-        .accessibilityHidden(!presented)
-        .onGeometryChange(for: Bool.self) { geometry in
-            geometry.frame(in: .global).maxX >= geometry.size.width - 0.5
-        } action: { visible in
-            presented = visible
-            if !visible { store.setListInteracting(false) }
-        }
-        .task {
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
-                clock = Date()
-            }
-        }
-        .onChange(of: store.base) { _, base in
-            disclosure = DrawerDisclosure(scope: base + (TalkLaunch.argument("-PocketDrawerPreferenceScope") ?? ""))
-        }
-        .onDisappear { store.setListInteracting(false) }
     }
 
     private var top: some View {
         HStack(spacing: 6) {
             HStack(spacing: 7) {
                 if presented {
-                    DrawerSearchField(query: $query, accessible: true).frame(height: searchHeight)
+                    DrawerSearchField(query: $panel.query, accessible: true).frame(height: searchHeight)
                 } else {
                     HStack(spacing: 7) {
                         Image(systemName: "magnifyingglass")
-                        Text(query.isEmpty ? "席を探す" : query).lineLimit(1)
+                        Text(panel.query.isEmpty ? "席を探す" : panel.query).lineLimit(1)
                         Spacer(minLength: 0)
                     }.foregroundStyle(.secondary).padding(.horizontal, 11)
                         .frame(height: searchHeight).accessibilityHidden(true)
                 }
-                if !query.isEmpty {
-                    Button { query = "" } label: {
+                if !panel.query.isEmpty {
+                    Button { panel.query = "" } label: {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                             .frame(width: 28, height: 32)
                     }.buttonStyle(.plain).accessibilityLabel("検索を消す")
@@ -127,15 +154,37 @@ struct DrawerView: View {
         HStack(spacing: 0) {
             shortcut("成果物", symbol: "doc.text", destination: .hub, id: "hub")
             shortcut("ファイル", symbol: "folder", destination: .files, id: "files")
-            shortcut("ハーネス", symbol: "person", destination: .hermes, id: "hermes")
+            // The harness's own face, the one its list and its rooms wear, so the way
+            // in is recognisably the same assistant (2026-10-25).
+            shortcut("ハーネス", symbol: "person", face: HermesLook.avatar, destination: .hermes, id: "hermes")
             shortcut("設定", symbol: "gearshape", destination: .settings, id: "settings")
         }.padding(.horizontal, 8).padding(.bottom, 5)
     }
 
-    private func shortcut(_ title: String, symbol: String, destination: Destination, id: String) -> some View {
+    private func shortcut(_ title: String, symbol: String, face: String? = nil, destination: Destination, id: String) -> some View {
         Button { open(destination) } label: {
             VStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 18))
+                // The symbol stays as the fallback should the image set ever be missing.
+                if let face, UIImage(named: face) != nil {
+                    // The drawing's ink alone, in the row's own colour: no plate, and
+                    // not the portrait's paper either (240/255 grey, which read as a
+                    // tile on the drawer and as a white block on dark). The paper is
+                    // lifted to white and the ink becomes the mask, so the face has a
+                    // line symbol's weight and colour beside the other three. 22 pt is
+                    // the height an 18 pt symbol's line occupies, so the four labels
+                    // stay on one baseline.
+                    Color("Accent")
+                        .frame(width: 22, height: 22)
+                        .mask {
+                            Image(face).resizable().interpolation(.high).scaledToFill()
+                                .frame(width: 22, height: 22)
+                                .grayscale(1).brightness(0.08)
+                                .colorInvert().luminanceToAlpha()
+                        }
+                        .accessibilityHidden(true)
+                } else {
+                    Image(systemName: symbol).font(.system(size: 18))
+                }
                 Text(title).font(.caption2).lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
                     .minimumScaleFactor(0.8).multilineTextAlignment(.center)
             }.frame(maxWidth: .infinity, minHeight: 54).contentShape(Rectangle())
@@ -144,10 +193,10 @@ struct DrawerView: View {
     }
 
     private func workspaceSection(_ workspace: DrawerWorkspace) -> some View {
-        let collapsed = disclosure.isCollapsed(workspace.id)
+        let collapsed = panel.disclosure.isCollapsed(workspace.id)
         return VStack(spacing: 0) {
             Button {
-                withAnimation(store.motion.rowAnimation) { disclosure.toggleWorkspace(workspace.id) }
+                withAnimation(store.motion.rowAnimation) { panel.disclosure.toggleWorkspace(workspace.id) }
             } label: {
                 Group {
                     if typeSize.isAccessibilitySize {
@@ -173,10 +222,10 @@ struct DrawerView: View {
                 ForEach(workspace.roots) { root in
                     seatRow(root.seat)
                     if !root.children.isEmpty {
-                        let expanded = disclosure.isExpanded(root.disclosureID, workspace: workspace.id)
+                        let expanded = panel.disclosure.isExpanded(root.disclosureID, workspace: workspace.id)
                         Button {
                             withAnimation(store.motion.rowAnimation) {
-                                disclosure.toggleRoot(root.disclosureID, workspace: workspace.id)
+                                panel.disclosure.toggleRoot(root.disclosureID, workspace: workspace.id)
                             }
                         } label: {
                             HStack(spacing: 5) {
@@ -221,7 +270,8 @@ struct DrawerView: View {
         return layout {
             if workspace.workingCount > 0 { badge("作業中 \(workspace.workingCount)", color: workingColor) }
             if workspace.attentionCount > 0 { badge("返事待ち \(workspace.attentionCount)", color: attentionColor) }
-            if workspace.workingCount == 0 && workspace.attentionCount == 0 { badge("動きなし", color: .secondary) }
+            if workspace.reviewCount > 0 { badge("要確認 \(workspace.reviewCount)", color: .secondary) }
+            if workspace.workingCount == 0 && workspace.attentionCount == 0 && workspace.reviewCount == 0 { badge("動きなし", color: .secondary) }
             Image(systemName: collapsed ? "chevron.down" : "chevron.up")
                 .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
         }
@@ -243,7 +293,7 @@ struct DrawerView: View {
     private func seatRow(_ seat: ConversationSeat, child: Bool = false, workspaceName: String? = nil,
                          identifier: String? = nil) -> some View {
         let destination = Destination.tab(seat.tab)
-        return Button { if let destination { open(destination) } } label: {
+        return Button { if let destination { open(destination, seat: seat) } } label: {
             HStack(alignment: .top, spacing: 9) {
                 SeatAvatar(seat: seat, size: child ? 26 : 30).padding(.top, 1)
                 VStack(alignment: .leading, spacing: 4) {
@@ -258,7 +308,7 @@ struct DrawerView: View {
                         }
                     }
                     AppIdentityLine(tab: seat.tab)
-                    if seat.needsAttention && !seat.question.isEmpty {
+                    if seat.needsAction && !seat.question.isEmpty {
                         Text(SessionPreview.mask(seat.question)).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
                     if let workspaceName {
@@ -268,10 +318,11 @@ struct DrawerView: View {
             }.padding(.horizontal, 12).padding(.vertical, 7).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle()).accessibilityHidden(true)
         }.buttonStyle(.plain).disabled(destination == nil)
-            .accessibilityLabel(([seat.name, agentName(seat), AppIdentity.metadata(seat.tab.sessionStatus), DrawerSeatState.label(seat)]
-                + (seat.needsAttention ? [SessionPreview.mask(seat.question)] : [])
+            .accessibilityLabel(([seat.name, agentName(seat), AppIdentity.metadata(for: seat.tab), DrawerSeatState.label(seat)]
+                + (seat.needsAction ? [SessionPreview.mask(seat.question)] : [])
                 + [workspaceName ?? ""]).filter { !$0.isEmpty }.joined(separator: "、"))
             .accessibilityIdentifier(identifier ?? "drawer.seat.\(seat.id)")
+            .contextMenu { SeatCloseMenuItem(store: store, seat: seat, source: .drawer) }
     }
 
     @ViewBuilder private func seatStatus(_ seat: ConversationSeat) -> some View {
@@ -285,12 +336,12 @@ struct DrawerView: View {
     }
 
     private func filesRow(_ workspace: DrawerWorkspace) -> some View {
-        let expanded = expandedFiles.contains(workspace.id)
+        let expanded = panel.expandedFiles.contains(workspace.id)
         return VStack(alignment: .leading, spacing: 0) {
             Divider().padding(.horizontal, 12)
             Button {
                 withAnimation(store.motion.rowAnimation) {
-                    if expanded { expandedFiles.remove(workspace.id) } else { expandedFiles.insert(workspace.id) }
+                    if expanded { panel.expandedFiles.remove(workspace.id) } else { panel.expandedFiles.insert(workspace.id) }
                 }
             } label: {
                 HStack(spacing: 7) {
@@ -321,10 +372,15 @@ struct DrawerView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 
-    private func open(_ destination: Destination) {
+    func open(_ destination: Destination, seat: ConversationSeat? = nil) {
         dismissSearch()
         store.setListInteracting(false)
+        let base = store.base
         navigate(destination)
+        // The drawer replaces the root path synchronously rather than pushing onto it.
+        guard let seat, store.base == base, store.navigationPath == [destination],
+              Destination.tab(seat.tab) == destination else { return }
+        store.situation.markSeen(seat.entry)
     }
 }
 

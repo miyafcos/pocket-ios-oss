@@ -6,7 +6,9 @@ struct SkillShelfImmediateNavigationStyle: PrimitiveButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button {
             SkillShelfMetrics.shared.beginToolbarTap()
+            let base = store.base, path = store.navigationPath
             let navigate = {
+                guard store.base == base, store.navigationPath == path else { return }
                 var transaction = Transaction(animation:nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { configuration.trigger() }

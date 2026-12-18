@@ -1,5 +1,5 @@
 {
-  "_source": "Claude Code 2.1.290のコマンド説明をもとにした互換表示用一覧。https://code.claude.com/docs/en/commands 。CLIの版によって利用できるコマンドは異なる。",
+  "_source": "Claude Code 2.1.290 の公式文書 (https://code.claude.com/docs/en/commands・model-config・remote-control) をもとにした互換表示用の一覧。fast と vim の切り替えは、このアプリの使い方の前提に合わせて載せていない。CLI の版によって使えるコマンドは異なる。",
   "_categories": {
     "text": "文字で済む。選ぶと入力欄に入り、送信ボタンで送る",
     "arg": "引数が要る。選ぶと『/名前 』を入れ、引数のヒントを薄く出す",

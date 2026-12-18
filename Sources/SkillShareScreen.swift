@@ -32,7 +32,23 @@ private final class SkillShareProgress: NSObject, URLSessionDownloadDelegate, @u
     private var generation = UUID()
     func clearItem() { item = nil }
     func cancel() { generation = UUID(); task?.cancel(); task = nil; busy = false; progress = nil }
-    func start(url:URL,name:String) {
+    static func prepare(_ data:Data,name:String,documentPath:String?) async throws -> URL {
+        if let documentPath {
+            guard !DocText.secretFile(documentPath) else { throw SkillShareArchive.Fault.protectedFile(FileOpen.name(documentPath)) }
+        } else {
+            try await Task.detached(priority:.userInitiated) { try SkillShareArchive.check(data) }.value
+        }
+        try Task.checkCancellation()
+        return try await DocViewerTransfer.save(data,name:name)
+    }
+    static func readDownload(_ temporary:URL,response:URLResponse) async throws -> (Data,HTTPURLResponse) {
+        try await Task.detached {
+            defer { try? FileManager.default.removeItem(at:temporary) }
+            guard let http = response as? HTTPURLResponse else { throw ClientError.invalidResponse }
+            return (try Data(contentsOf:temporary),http)
+        }.value
+    }
+    func start(url:URL,name:String,documentPath:String? = nil) {
         guard !busy else { return }
         busy = true; failure = nil; progress = nil; generation = UUID()
         let current = generation
@@ -45,17 +61,19 @@ private final class SkillShareProgress: NSObject, URLSessionDownloadDelegate, @u
                 } else {
                     let delegate = SkillShareProgress { [weak self] fraction in Task { @MainActor in if self?.generation == current { self?.progress = fraction } } }
                     let (temporary,raw) = try await DocViewerTransfer.session.download(for:PocketDevice.request(URLRequest(url:url)),delegate:delegate)
-                    guard let http = raw as? HTTPURLResponse else { throw ClientError.invalidResponse }
-                    response = http; data = try await Task.detached { try Data(contentsOf:temporary) }.value
+                    (data,response) = try await Self.readDownload(temporary,response:raw)
                 }
                 try Task.checkCancellation()
                 guard response.statusCode == 200 else { failure = SkillShareFault.message(data,status:response.statusCode); return }
                 progress = 1
-                let local = try await DocViewerTransfer.save(data,name:name)
+                let local = try await Self.prepare(data,name:name,documentPath:documentPath)
                 guard !Task.isCancelled, generation == current else {
                     await DocViewerTransfer.removeTemporaryShare(local); return
                 }
                 item = .init(url:local)
+            } catch let error as SkillShareArchive.Fault {
+                guard !Task.isCancelled, generation == current else { return }
+                failure = error.message
             } catch {
                 if !Task.isCancelled && generation == current { failure = "つながりませんでした。" + error.localizedDescription }
             }
@@ -75,6 +93,12 @@ struct SkillShareScreen: View {
         self.skill = skill; self.base = base; self.initial = initial
         _payload = State(initialValue:initial)
     }
+    static let archiveNote = "鍵の印の付いたものと、.env・認証情報・鍵のファイルは PC が外します。ほかに鍵らしい名前のファイルが残ると、zip は共有できません。"
+    static func documentNotice(_ path:String?)->String? {
+        guard let path, DocText.secretFile(path) else { return nil }
+        return SkillShareArchive.Fault.protectedFile(FileOpen.name(path)).message
+    }
+    private var protectedDocument:Bool { Self.documentNotice(skill.docPath) != nil }
     private var single:Bool { payload?.single ?? (skill.kind == "command") }
     var body:some View {
         NavigationStack {
@@ -82,13 +106,16 @@ struct SkillShareScreen: View {
                 VStack(alignment:.leading,spacing:18) {
                     if single {
                         Text("このコマンドのファイルを共有").font(.headline)
-                        Button("このコマンドのファイルを共有") { shareDocument() }.buttonStyle(.borderedProminent).frame(maxWidth:.infinity).accessibilityIdentifier("share.skillmd")
+                        Button("このコマンドのファイルを共有") { shareDocument() }.buttonStyle(.borderedProminent).frame(maxWidth:.infinity).disabled(protectedDocument).accessibilityIdentifier("share.skillmd")
                     } else if let payload {
                         plan(payload.share)
                     } else if let failure {
                         Text(failure).foregroundStyle(.secondary).accessibilityIdentifier("share.error")
                         Button("もう一度") { Task { await load() } }
                     } else { ProgressView("共有するファイルを読み込んでいます") }
+                    if single || payload != nil, let notice = Self.documentNotice(skill.docPath) {
+                        Text(notice).font(.caption).foregroundStyle(.orange)
+                    }
                     if download.busy {
                         VStack(spacing:10) {
                             if let progress = download.progress { ProgressView(value:progress) } else { ProgressView("取り込んでいます") }
@@ -122,14 +149,18 @@ struct SkillShareScreen: View {
                 ForEach(plan.include) { item in
                     Button { selection.toggle(item) } label: {
                         HStack(spacing:10) {
-                            Image(systemName:item.required ? "lock.fill" : selection.off.contains(item.key) ? "circle" : "checkmark.circle.fill")
+                            Image(systemName:item.required ? "checkmark.seal.fill" : selection.off.contains(item.key) ? "circle" : "checkmark.circle.fill")
                                 .foregroundStyle(item.required ? Color.secondary : selection.off.contains(item.key) ? Color.secondary : Color("Accent"))
                             Image(systemName:item.dir ? "folder" : "doc.text").foregroundStyle(.secondary)
-                            Text(item.key + (item.dir ? "/" : "")).font(.callout).lineLimit(2)
+                            VStack(alignment:.leading,spacing:3) {
+                                Text(item.key + (item.dir ? "/" : "")).font(.callout).lineLimit(2)
+                                if item.required { Text("必ず入る").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true) }
+                            }
                             Spacer(minLength:4)
                             Text(item.dir ? "\(item.files) ファイル · \(FileOpen.size(item.size))" : FileOpen.size(item.size)).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
                         }.padding(12).frame(maxWidth:.infinity).contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(item.required || download.busy).accessibilityIdentifier("share.include." + item.key)
+                        .accessibilityValue(item.required ? "必ず入る" : selection.off.contains(item.key) ? "入れない" : "入れる")
                     Divider().padding(.leading,42)
                 }
             }.background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:16))
@@ -139,6 +170,7 @@ struct SkillShareScreen: View {
                     ForEach(plan.exclude) { group in
                         Button { selection.toggle(group) } label: { groupRow(group,locked:false) }
                             .buttonStyle(.plain).disabled(download.busy).accessibilityIdentifier("share.exclude." + group.reason)
+                            .accessibilityValue(selection.on.contains(group.reason) ? "入れる" : "入れない")
                         Divider().padding(.leading,42)
                     }
                 }.background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:16))
@@ -147,12 +179,16 @@ struct SkillShareScreen: View {
                 VStack(spacing:0) {
                     ForEach(plan.never) { group in
                         Button {} label: { groupRow(group,locked:true) }.buttonStyle(.plain).disabled(true).accessibilityIdentifier("share.never." + group.reason)
+                            .accessibilityValue("共有しない")
                     }
                 }.foregroundStyle(.secondary).background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:16))
             }
-            Label("鍵の印の付いたものと、.env・credentials・鍵のファイルは入りません。",systemImage:"lock.fill").font(.caption).foregroundStyle(.secondary)
+            Label(Self.archiveNote,systemImage:"lock.fill").font(.caption).foregroundStyle(.secondary)
             if selection.hasUnresolvedOverlap(plan) {
                 Text("選択したフォルダ内の除外分は、取り込み時に差し引かれます。").font(.caption).foregroundStyle(.secondary)
+            }
+            if selection.hasCommaExclusion {
+                Text("名前に半角カンマがある項目は外せません。入れるものを選び直してください。").font(.caption).foregroundStyle(.orange)
             }
             if selection.exceeds(plan) {
                 Text("上限は \(plan.limits.files) ファイル・\(FileOpen.size(plan.limits.bytes)) です。入れるものを減らしてください。").font(.caption).foregroundStyle(.orange)
@@ -161,9 +197,9 @@ struct SkillShareScreen: View {
                 do { download.start(url:try selection.url(base:base,id:skill.id),name:plan.zipName) }
                 catch { failure = "このスキルの場所を開けません。" }
             } label: { Label("zip にして共有…",systemImage:"square.and.arrow.up").font(.headline).frame(maxWidth:.infinity).padding(14).foregroundStyle(.white).background(Color("Accent"),in:RoundedRectangle(cornerRadius:14)) }
-                .buttonStyle(.plain).disabled(selection.exceeds(plan) || download.busy).accessibilityIdentifier("share.zip")
+                .buttonStyle(.plain).disabled(selection.hasCommaExclusion || selection.exceeds(plan) || download.busy).accessibilityIdentifier("share.zip")
             Button("SKILL.md だけ共有") { shareDocument() }.font(.callout).frame(maxWidth:.infinity).padding(14).background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:14))
-                .buttonStyle(.plain).disabled(download.busy).accessibilityIdentifier("share.skillmd")
+                .buttonStyle(.plain).disabled(protectedDocument || download.busy).accessibilityIdentifier("share.skillmd")
         }
     }
     private func groupRow(_ group:SkillShareGroup,locked:Bool)->some View {
@@ -171,6 +207,7 @@ struct SkillShareScreen: View {
             Image(systemName:locked ? "lock.fill" : selection.on.contains(group.reason) ? "checkmark.circle.fill" : "circle").foregroundStyle(selection.on.contains(group.reason) && !locked ? Color("Accent") : .secondary)
             VStack(alignment:.leading,spacing:4) {
                 Text(group.title).font(.callout)
+                if locked { Text("共有しない").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true) }
                 Text(group.paths.joined(separator:"・") + (group.more > 0 ? "・ほか \(group.more)" : "")).font(.caption).foregroundStyle(.secondary).lineLimit(3)
             }
             Spacer(minLength:4)
@@ -183,7 +220,7 @@ struct SkillShareScreen: View {
         catch { failure = "共有するファイルを読めませんでした。" }
     }
     private func shareDocument() {
-        guard let path = skill.docPath, let url = FileOpen.contentURL(base:base,path:path) else { failure = "説明書の場所がありません。"; return }
-        download.start(url:url,name:single ? FileOpen.name(path) : "SKILL.md")
+        guard !protectedDocument, let path = skill.docPath, let url = FileOpen.contentURL(base:base,path:path) else { failure = "説明書の場所がありません。"; return }
+        download.start(url:url,name:single ? FileOpen.name(path) : "SKILL.md",documentPath:path)
     }
 }

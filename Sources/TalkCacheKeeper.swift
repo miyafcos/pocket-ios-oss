@@ -72,13 +72,44 @@ struct TalkWarmCandidate: Sendable, Equatable {
     let mark: String
 }
 
+struct TalkWarmHistory {
+    private static let markLimit = 512
+    private(set) var fetched: [String] = []
+    private var warmedMarks: [String: String] = [:]
+    var markCount: Int { warmedMarks.count }
+
+    mutating func recordFetch(_ id: String) {
+        if fetched.count == TalkCacheKeeper.warmLimit { fetched.removeFirst() }
+        fetched.append(id)
+    }
+
+    mutating func marks(for candidates: [TalkWarmCandidate], base: String) -> [String: String] {
+        let prefix = base + "\u{0}"
+        var current: [String: String] = [:]
+        for candidate in candidates {
+            if let mark = warmedMarks[prefix + candidate.id] { current[candidate.id] = mark }
+        }
+        // Make room for a whole pass without evicting a listed room for a closed one.
+        if warmedMarks.count + TalkCacheKeeper.warmLimit > Self.markLimit {
+            warmedMarks = Dictionary(uniqueKeysWithValues: current.map { (prefix + $0.key, $0.value) })
+        }
+        return current
+    }
+
+    mutating func settle(_ candidate: TalkWarmCandidate, base: String) {
+        let key = base + "\u{0}" + candidate.id
+        guard warmedMarks.count < Self.markLimit || warmedMarks[key] != nil else { return }
+        warmedMarks[key] = candidate.mark
+    }
+}
+
 /// Keeps the talk cache of listed rooms current, one fetch at a time.
 actor TalkWarmer {
     static let shared = TalkWarmer()
-    private var warmedMarks: [String: String] = [:]
+    private var history = TalkWarmHistory()
     private var running = false
     private var pending: (candidates: [TalkWarmCandidate], base: String)?
-    private(set) var fetched: [String] = []
+    var fetched: [String] { history.fetched }
 
     /// Which rooms to fetch, newest move first: moved since the last warm, not
     /// open on screen, and with no saved copy at least as new as the move.
@@ -121,34 +152,34 @@ actor TalkWarmer {
     func run(_ candidates: [TalkWarmCandidate], base: String, client: TalkReadClient?, directory: URL?) async {
         running = true; defer { running = false }
         let reader = client ?? TalkReadClient(base: base)
-        let marks = warmedMarks.filter { $0.key.hasPrefix(base + "\u{0}") }
-            .reduce(into: [String: String]()) { $0[String($1.key.dropFirst(base.count + 1))] = $1.value }
+        let marks = history.marks(for: candidates, base: base)
         let planned = Self.plan(candidates, warmed: marks, open: TalkCacheKeeper.openRooms,
                                 savedAt: { TalkCache(base: base, sessionID: $0, directory: directory).savedAt() })
-        // Rooms left out because their saved copy is already newer count as warmed at this mark.
-        for candidate in candidates where !planned.contains(candidate) && !candidate.mark.isEmpty {
-            if TalkCache(base: base, sessionID: candidate.id, directory: directory).savedAt() != nil {
-                warmedMarks[base + "\u{0}" + candidate.id] = candidate.mark
-            }
-        }
+        // plan also excludes open rooms and overflow beyond the limit. Neither
+        // is evidence that the corresponding mark has actually been fetched.
         for candidate in planned {
             if Task.isCancelled { return }
             // A room opened while this pass ran is now kept current by itself.
+            let cache = TalkCache(base: base, sessionID: candidate.id, directory: directory)
+            let id = cache.beginWarm()
+            defer { cache.endWarm(id) }
             if TalkCacheKeeper.openRooms.contains(candidate.id) { continue }
             do {
                 let response: TalkResponse = try await reader.get(
                     "talk/\(candidate.id)", query: [.init(name: "limit", value: "50")])
-                fetched.append(candidate.id)
-                warmedMarks[base + "\u{0}" + candidate.id] = candidate.mark
-                // Only a transcript is a conversation worth keeping.
-                guard response.source == nil || response.source == "transcript", !response.events.isEmpty else { continue }
-                TalkCache(base: base, sessionID: candidate.id, directory: directory).save(response.events)
+                history.recordFetch(candidate.id)
+                guard !Task.isCancelled, !TalkCacheKeeper.openRooms.contains(candidate.id) else { continue }
+                // A terminal fallback settles the mark but never replaces a transcript.
+                if response.source == nil || response.source == "transcript" {
+                    guard cache.save(response.events, snapshot: response, warmID: id) else { continue }
+                }
+                history.settle(candidate, base: base)
             } catch ClientError.server(let code, _, _, _, _) where (400..<500).contains(code) {
                 // A structured refusal is final for this mark, just like a plain HTTP 4xx.
-                warmedMarks[base + "\u{0}" + candidate.id] = candidate.mark
+                history.settle(candidate, base: base)
             } catch ClientError.http(let code) where (400..<500).contains(code) {
                 // A room the server does not know stays unknown until it moves again.
-                warmedMarks[base + "\u{0}" + candidate.id] = candidate.mark
+                history.settle(candidate, base: base)
             } catch {
                 continue
             }

@@ -8,12 +8,12 @@ import Observation
 @MainActor final class TalkViewController: UIViewController, UITextViewDelegate, PHPickerViewControllerDelegate {
     let store: TalkStore
     let motion: MotionSettings
+    let openDesk: DeskOpenAction
     let input = ImagePasteTextView()
     let composer = UIView()
     private let placeholder = UILabel()
     private let attach = UIButton(type: .system)
     private let send = UIButton(type: .system)
-    private let slashButton = UIButton(type: .system)
     private let selectionStrip = UIStackView()
     private var selectionHeight: NSLayoutConstraint!
     private var sendWidth: NSLayoutConstraint!
@@ -21,6 +21,9 @@ import Observation
     // The pictures attached to the draft, one row each, above the input: until
     // this the only sign of one was its path in the text.
     private let attachmentStrip = UIStackView()
+    private let pictureScroll = UIScrollView()
+    private let pictureRow = UIStackView()
+    private var seenAttachmentIDs: [String] = []
     private var seenVideoRevision = -1
     private var pickingVideo = false
     private var videoHeight: NSLayoutConstraint!
@@ -32,25 +35,32 @@ import Observation
     private var stripHeight: NSLayoutConstraint!
     private var seenAttachmentRevision = -1
     private var textHeight: NSLayoutConstraint!
-    private var host: UIHostingController<TalkTranscriptView>!
+    private var host: UIHostingController<AnyView>!
+    private var mountingTranscript = false
+    private var transcriptMounted = false
     private var lastGeometry = ""
-    /// The reader's distance to the end of the room while older lines are fetched.
-    private var gapToEnd: CGFloat?
-    private var seenOlderRevision = 0
-    private var seenLoadingOlder = false
+    private var scrollProbe: TalkScrollProbe?
+    private lazy var scrolling = TalkScrollCoordinator(store: store, motion: motion)
     private var commands: [String] = []
+    private var seenSessionID: String?
     private var seenDraftRevision = 0
     private var seenDeliveryRevision = -1
     private var hasPrompts = false
     private var deferredDraft: String?
+    private var shownDraft = ""
     private var commandsKey: String { "talk.native.commands:\(store.base):\(store.sessionID)" }
     private let logger = Logger(subsystem: "dev.miyazaki.pocket", category: "TalkNative")
-    init(store: TalkStore, motion: MotionSettings) { self.store = store; self.motion = motion; super.init(nibName: nil, bundle: nil) }
+    init(store: TalkStore, motion: MotionSettings, openDesk: DeskOpenAction = .init(open: { _ in })) {
+        self.store = store; self.motion = motion; self.openDesk = openDesk
+        super.init(nibName: nil, bundle: nil)
+    }
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        host = UIHostingController(rootView: TalkTranscriptView(motion: motion, store: store))
+        // Reserve the final transcript viewport immediately. Populate it only
+        // after the native composer has had a display turn of its own.
+        host = UIHostingController(rootView: AnyView(Color(uiColor: .systemBackground).accessibilityHidden(true)))
         host.safeAreaRegions = []
         addChild(host); view.addSubview(host.view); host.didMove(toParent: self)
         host.view.translatesAutoresizingMaskIntoConstraints = false
@@ -76,7 +86,6 @@ import Observation
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: TalkViewController, _: UITraitCollection) in
             self.updateFonts(); self.resizeInput()
         }
-        if !store.dryRun { commands = UserDefaults.standard.stringArray(forKey: commandsKey) ?? [] }
         NotificationCenter.default.addObserver(self, selector: #selector(evidenceAction(_:)), name: TalkEvidence.notification, object: nil)
         // "画像を貼り付け" is greyed while the board holds no picture; the board
         // changes when this app copies and, more often, while it is in the
@@ -84,6 +93,18 @@ import Observation
         NotificationCenter.default.addObserver(self, selector: #selector(pasteboardChanged), name: UIPasteboard.changedNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(pasteboardChanged), name: UIApplication.didBecomeActiveNotification, object: nil)
         observeStore()
+        if TalkScrollStubFixture.active && TalkLaunch.measuring {
+            scrollProbe = TalkScrollProbe(in: view, scroll: { [weak self] in self?.transcriptScroll },
+                                         following: { [weak self] in self?.store.followingNewest == true },
+                                         metrics: { [weak self] in
+                                             guard let self else { return [:] }
+                                             var result = TalkTranscriptMetrics.sample(self.store, scroll: self.transcriptScroll)
+                                             result.merge(self.scrolling.historyProbe, uniquingKeysWith: { _, new in new })
+                                             result["inputY"] = Double(self.input.convert(self.input.bounds, to: nil).minY)
+                                             result["composerY"] = Double(self.composer.convert(self.composer.bounds, to: nil).minY)
+                                             return result
+                                         }, historyRevision: { [weak self] in self?.store.olderRevision ?? 0 })
+        }
     }
     @objc private func pasteboardChanged() { if isViewLoaded { rebuildMenu() } }
     /// The `+` menu as built, for tests that check which entries are offered.
@@ -93,60 +114,22 @@ import Observation
             updateComposer()
             // Reading it here is what subscribes this controller to it.
             _ = store.revision
-            _ = store.followingNewest
             _ = store.loadingOlder
             _ = store.olderRevision
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.observeStore()
-                if self.seenLoadingOlder != self.store.loadingOlder {
-                    self.seenLoadingOlder = self.store.loadingOlder
-                    if self.store.loadingOlder { self.rememberGapToEnd() }
-                }
-                if self.seenOlderRevision != self.store.olderRevision {
-                    self.seenOlderRevision = self.store.olderRevision
-                    self.restoreGapToEnd()
-                }
-                self.keepOnNewest()
+                self.scrolling.synchronizeConversation()
+                self.scrolling.requestFollow()
+                // A refresh that ends while the reader is near the top may free the next page.
+                self.scrolling.requestOlderCheck()
             }
         }
     }
-    // Older lines arrive above the reader, so the scroll view grows upward and
-    // the offset they were sitting at now points somewhere else: the room jumped
-    // to the end and the lines they asked for were never shown (2026-09-20,
-    // 「さらに読む、押しても、真下に連れてかれ」). What stays the same across a
-    // prepend is the distance to the end, so that is what is kept.
-    private func rememberGapToEnd() {
-        guard let scroll = transcriptScroll else { return }
-        gapToEnd = scroll.contentSize.height - scroll.contentOffset.y
-    }
-    /// Consumed as it is applied, and applied again over the next few frames:
-    /// the rows land before SwiftUI has laid them out, so the first answer to
-    /// contentSize is not the one that counts.
-    private func restoreGapToEnd() {
-        guard let gap = gapToEnd else { return }
-        gapToEnd = nil
-        keepGapToEnd(gap, repeats: 4)
-    }
-    private func keepGapToEnd(_ gap: CGFloat, repeats: Int) {
-        guard let scroll = transcriptScroll, scroll.contentSize.height > 0 else { return }
-        let target = max(-scroll.adjustedContentInset.top, scroll.contentSize.height - gap)
-        if abs(scroll.contentOffset.y - target) > 1 {
-            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: target), animated: false)
-        }
-        guard repeats > 0 else { return }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
-            self?.keepGapToEnd(gap, repeats: repeats - 1)
-        }
-    }
-    // The transcript is a SwiftUI ScrollView hosted here. Neither
-    // ScrollViewProxy.scrollTo nor ScrollPosition moved it (measured: asked four
-    // times, still 4,000 points from the end), so the scroll view is moved
-    // directly. The room lands on its newest line and stays there until the
-    // reader goes up; layout of markdown and tables settles a few frames late,
-    // so the offset is set again as it does.
+    // ScrollPosition and ScrollViewProxy did not move this hosted transcript in
+    // earlier measurements. The single coordinator observes its real geometry
+    // and writes its offset without replacing SwiftUI's scroll-view delegate.
     private var transcriptScroll: UIScrollView? {
         func find(_ view: UIView) -> UIScrollView? {
             if let scroll = view as? UIScrollView { return scroll }
@@ -155,31 +138,62 @@ import Observation
         }
         return isViewLoaded ? find(host.view) : nil
     }
-    func keepOnNewest(repeats: Int = 3) {
-        guard store.followingNewest else { return }
-        stickToBottom()
-        guard repeats > 0 else { return }
+
+    private func scheduleTranscriptMount() {
+        guard !transcriptMounted, !mountingTranscript, view.window != nil else { return }
+        mountingTranscript = true
+        // Compose the SwiftUI transcript after the native composer has laid
+        // out. Doing both inside the push blocked a single main-loop turn.
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
-            self?.keepOnNewest(repeats: repeats - 1)
+            await TalkDisplayTurn.wait()
+            guard let self else { return }
+            self.mountingTranscript = false
+            guard self.viewIfLoaded?.window != nil else { return }
+            self.transcriptMounted = true
+            self.host.rootView = AnyView(TalkTranscriptView(motion: self.motion, store: self.store,
+                                                           openDesk: self.openDesk, scrolling: self.scrolling))
+            // The hosted scroll view only exists once the new root has been laid
+            // out, and a delayed mount may have no later parent layout to attach
+            // it (an idle, cached room). Lay it out now and attach directly, and
+            // still ask for a parent layout as the fallback.
+            self.host.view.setNeedsLayout()
+            self.host.view.layoutIfNeeded()
+            if let scroll = self.transcriptScroll { self.scrolling.attach(scroll) }
+            self.view.setNeedsLayout()
         }
     }
-    private func stickToBottom() {
-        guard store.freshStart == nil, store.followingNewest,
-              let scroll = transcriptScroll, scroll.bounds.height > 0 else { return }
-        let bottom = scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom
-        let target = max(-scroll.adjustedContentInset.top, bottom)
-        guard abs(scroll.contentOffset.y - target) > 1 else { return }
-        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: target), animated: false)
-    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        store.setAnswerCover(.host, false)
+        // A mount whose display turn ended while the room was off screen gave up;
+        // coming back need not lay the parent out again to ask for it (B12).
+        scheduleTranscriptMount()
+        if let scroll = transcriptScroll { scrolling.attach(scroll) }
+        LaunchPaintProbe.appeared(in: view)
         if TalkLaunch.evidenceFlag("-PocketEvidenceKeyboard") { input.becomeFirstResponder() }
+    }
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        store.setAnswerCover(.host, true)
+        scrolling.detach()
     }
     private func buildComposer() {
         composer.translatesAutoresizingMaskIntoConstraints = false
-        composer.backgroundColor = .secondarySystemBackground
+        // A card that lifts off the room: white with a hairline and a soft
+        // shadow in light mode, the raised grey in dark. The flat grey bar with
+        // a bare "+" and a "/" read as unfinished (owner 2026-12-14).
+        composer.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? .secondarySystemBackground : .systemBackground }
         composer.layer.cornerRadius = 26
+        composer.layer.cornerCurve = .continuous
+        composer.layer.borderWidth = 0.5
+        composer.layer.shadowColor = UIColor.black.cgColor
+        composer.layer.shadowOffset = CGSize(width: 0, height: 2)
+        composer.layer.shadowRadius = 10
+        updateComposerEdge()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: TalkViewController, _: UITraitCollection) in
+            self.updateComposerEdge()
+        }
         composer.accessibilityIdentifier = "talk.composer"
         view.addSubview(composer)
         input.translatesAutoresizingMaskIntoConstraints = false
@@ -192,7 +206,8 @@ import Observation
         input.delegate = self
         input.accessibilityIdentifier = "talk.input"
         input.accessibilityLabel = Copy.composePlaceholder
-        input.text = store.draft
+        input.text = store.shownDraft(store.draft)
+        shownDraft = input.text
         input.onPasteImage = { [weak self] image in self?.adopt(image) }
         input.onPasteVideo = { [weak self] provider in self?.adoptVideo(provider) }
         addChild(videoHost)
@@ -206,6 +221,7 @@ import Observation
         attachmentStrip.spacing = 6
         attachmentStrip.translatesAutoresizingMaskIntoConstraints = false
         attachmentStrip.accessibilityIdentifier = "talk.attachments"
+        buildPictureStrip()
         placeholder.text = Copy.composePlaceholder
         placeholder.textColor = .placeholderText
         placeholder.adjustsFontForContentSizeCategory = true
@@ -215,21 +231,18 @@ import Observation
         selectionStrip.translatesAutoresizingMaskIntoConstraints = false
         selectionHeight = selectionStrip.heightAnchor.constraint(equalToConstant: 0)
         selectionHeight.isActive = true
-        for (button, symbol, label, id) in [(attach, "plus", "添付とクイックコマンド", "talk.attach"),
-                                          (slashButton, "", TalkSelectCopy.slash, "talk.slash"),
+        // Commands and skills are in the "+" menu; "/" typed in the input still
+        // lists them inline (owner 2026-12-14: no "/" button of its own).
+        for (button, symbol, label, id) in [(attach, "plus", "添付・コマンドとスキル", "talk.attach"),
                                           (send, "arrow.up", "送信", "talk.send")] {
             var configuration = UIButton.Configuration.plain()
-            configuration.image = symbol.isEmpty ? nil : UIImage(systemName: symbol)
-            if button === slashButton { configuration.title = "/" }
+            configuration.image = UIImage(systemName: symbol)
             configuration.baseForegroundColor = .label
-            configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 20, weight: .regular)
-            if button === slashButton {
-                configuration.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
-                    var result = attributes; result.font = .systemFont(ofSize: 22); return result
-                }
-            }
-            configuration.background.backgroundColor = button === attach ? .clear : .tertiarySystemFill
-            configuration.background.cornerRadius = 22
+            configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+            // A 36-point disc inside the 44-point target.
+            configuration.background.backgroundColor = .tertiarySystemFill
+            configuration.background.backgroundInsets = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)
+            configuration.background.cornerRadius = 18
             button.configuration = configuration
             button.accessibilityLabel = label; button.accessibilityIdentifier = id
             button.translatesAutoresizingMaskIntoConstraints = false
@@ -239,10 +252,9 @@ import Observation
             button.heightAnchor.constraint(equalToConstant: 44).isActive = true
         }
         send.addTarget(self, action: #selector(submit), for: .touchUpInside)
-        slashButton.addTarget(self, action: #selector(showSlash), for: .touchUpInside)
         attach.showsMenuAsPrimaryAction = true
         rebuildMenu()
-        for child in [selectionStrip, attachmentStrip, input, placeholder, attach, slashButton, send] { composer.addSubview(child) }
+        for child in [selectionStrip, attachmentStrip, input, placeholder, attach, send] { composer.addSubview(child) }
         textHeight = input.heightAnchor.constraint(equalToConstant: 36)
         // The strip is 0 points tall while empty, so the input sits where it always did.
         inputTop = input.topAnchor.constraint(equalTo: attachmentStrip.bottomAnchor)
@@ -257,19 +269,22 @@ import Observation
             attachmentStrip.trailingAnchor.constraint(equalTo: input.trailingAnchor),
             inputTop,
             input.bottomAnchor.constraint(equalTo: composer.bottomAnchor, constant: -8),
-            input.leadingAnchor.constraint(equalTo: slashButton.trailingAnchor, constant: 4),
+            input.leadingAnchor.constraint(equalTo: attach.trailingAnchor, constant: 6),
             input.trailingAnchor.constraint(equalTo: send.leadingAnchor, constant: -4), textHeight,
             placeholder.leadingAnchor.constraint(equalTo: input.leadingAnchor),
             placeholder.trailingAnchor.constraint(equalTo: input.trailingAnchor),
             placeholder.topAnchor.constraint(equalTo: input.topAnchor, constant: 6),
             attach.leadingAnchor.constraint(equalTo: composer.leadingAnchor, constant: 4),
             attach.bottomAnchor.constraint(equalTo: composer.bottomAnchor, constant: -4),
-            slashButton.leadingAnchor.constraint(equalTo: attach.trailingAnchor),
-            slashButton.bottomAnchor.constraint(equalTo: composer.bottomAnchor, constant: -4),
             send.trailingAnchor.constraint(equalTo: composer.trailingAnchor, constant: -4),
             send.bottomAnchor.constraint(equalTo: composer.bottomAnchor, constant: -4)
         ])
         updateFonts()
+    }
+    private func updateComposerEdge() {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        composer.layer.borderColor = UIColor.separator.resolvedColor(with: traitCollection).cgColor
+        composer.layer.shadowOpacity = dark ? 0 : 0.08
     }
     private func updateFonts() {
         // Same 15 pt step as the transcript and the situation previews.
@@ -278,28 +293,56 @@ import Observation
     }
     func updateComposer() {
         guard isViewLoaded else { return }
+        if seenSessionID != store.sessionID {
+            seenSessionID = store.sessionID
+            if !store.dryRun && !store.sessionID.isEmpty {
+                commands = UserDefaults.standard.stringArray(forKey: commandsKey) ?? []
+            }
+        }
         placeholder.isHidden = !input.text.isEmpty
         if seenDeliveryRevision != store.deliveryRevision {
             seenDeliveryRevision = store.deliveryRevision
             hasPrompts = !store.prompts.load().isEmpty
         }
-        if seenDraftRevision != store.draftRevision {
+        if seenDraftRevision != store.draftRevision
+            || (store.sharesAgyDraft && shownDraft != store.shownDraft(store.draft) && input.markedTextRange == nil) {
             seenDraftRevision = store.draftRevision
-            if input.markedTextRange != nil { deferredDraft = store.draft }
-            else { input.text = store.draft }
+            store.adoptRestoredPictures()
+            let draft = store.shownDraft(store.draft)
+            if input.markedTextRange == nil {
+                if input.text != draft { input.text = draft }
+                shownDraft = draft
+            } else if !store.sharesAgyDraft, input.text != draft {
+                deferredDraft = draft
+            }
         }
-        if seenAttachmentRevision != store.attachmentRevision || seenVideoRevision != store.videos.revision {
+        if seenAttachmentRevision != store.attachmentRevision || seenVideoRevision != store.videos.revision
+            || seenAttachmentIDs != store.presentAttachments.map(\.id) {
             seenAttachmentRevision = store.attachmentRevision
             seenVideoRevision = store.videos.revision
             rebuildAttachmentStrip()
         }
-        let hasText = !TalkSendText.normalize(input.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        // A nonempty draft still uses the existing ordered send/reservation path.
-        let stop = !hasText && store.snapshot?.status == "working" && !store.freshAwaitingInput
+        input.allowsMediaPaste = (store.launch == nil || store.canAttach) && store.snapshot?.offersUpload != false
+        let stop = showsStopAction
+        composerShowsStop = stop
+        composerAgyIdentity = store.snapshot?.agyIdentity
+        displayedKeyboard = store.keyboardTarget
         // Windows is where the message would go; while it cannot be reached the draft stays and send waits.
-        let winBlocked = ConnectionMonitor.shared.blocksWinSend
-        send.isEnabled = !winBlocked && (stop ? store.canInterrupt : store.canCompose && TalkSendText.valid(TalkSendText.normalize(input.text)))
-        attach.isEnabled = !store.attaching && !store.videos.busy && !store.sending && !store.questionOpen
+        let winBlocked = ConnectionMonitor.shared.blocksWinSend && !store.queuesLaunchMessage
+        send.isHidden = stop ? store.snapshot?.canInterrupt == false
+            || (store.snapshot?.agent == "agy" && store.snapshot?.offersInterrupt != true)
+            : store.snapshot?.agent == "agy" && store.snapshot?.offersSend != true
+        // What would be sent: the input and the attachment paths it hides.
+        let normalized = TalkSendText.normalize(store.fullDraft(typed: input.text))
+        let lengthNotice = TalkSendText.lengthNotice(normalized)
+        send.isEnabled = !send.isHidden && !winBlocked
+            && (stop ? store.canInterrupt : store.canSubmit && TalkSendText.valid(normalized))
+        // Pictures and saved text keep the rule the "+" always had. The command
+        // palette, there since the "/" button went (2026-12-14), also opens while
+        // a send is under way or a new seat is starting, as that button did.
+        menuAttachable = (store.launch == nil || store.canAttach)
+            && !store.attaching && !store.videos.busy && !store.sending && !store.questionOpen
+        attach.isEnabled = !store.attaching && !store.videos.busy && !store.questionOpen
         let armed = store.clearArmed
         send.configuration?.image = armed ? nil : UIImage(systemName: stop ? "stop.fill" : "arrow.up")
         send.configuration?.title = armed ? TalkSelectCopy.confirmClear : nil
@@ -308,17 +351,18 @@ import Observation
         }
         sendWidth.constant = armed ? 154 : 44
         send.accessibilityLabel = armed ? TalkSelectCopy.confirmClear : stop ? TalkSelectCopy.interrupt : "送信"
-        send.accessibilityHint = armed ? TalkSelectCopy.clearHint : nil
-        slashButton.isEnabled = !store.attaching && !store.videos.busy
+        send.accessibilityHint = armed ? TalkSelectCopy.clearHint : stop ? nil : lengthNotice
+        send.accessibilityValue = stop ? nil : store.pendingInputNotice
+        input.accessibilityHint = lengthNotice ?? store.pendingInputNotice
         // While the seat is asking, say so where the message would have gone.
         // VoiceOver reads the text view, not this label, so both carry it.
-        let currentAgent = store.snapshot?.agent == "codex" ? "codex" : "claude"
+        let currentAgent = TalkSlashCatalog.agent(for: store.snapshot?.agent ?? store.launch?.record.request.target)
         if store.slash.agent != currentAgent { store.slash.agent = currentAgent }
         let entry = store.slash.entry(for: input.text)
-        placeholder.text = store.questionOpen ? TalkSelectCopy.selectionFirst : winBlocked ? ConnectionCopy.sendWhenWin : entry?.category == .arg ? entry?.argHint ?? Copy.composePlaceholder : Copy.composePlaceholder
+        placeholder.text = store.questionOpen ? store.selectionNotice : winBlocked ? ConnectionCopy.sendWhenWin : entry?.category == .arg ? entry?.argHint ?? Copy.composePlaceholder : Copy.composePlaceholder
         input.accessibilityLabel = placeholder.text
         placeholder.isHidden = !input.text.isEmpty
-        updateSelectionStrip()
+        updateSelectionStrip(lengthNotice: lengthNotice)
         updateSendColor()
         resizeInput()
         rebuildMenu()
@@ -330,32 +374,63 @@ import Observation
             guard let self else { return }
             self.insertSlash(entry)
             self.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { self.input.becomeFirstResponder() }
-        }, close: { [weak self] in self?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) }))
+        }, close: { [weak self] in self?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) })
+            .onDisappear { [weak store] in store?.setAnswerCover(.commands, false) })
         if let presentation = sheet.sheetPresentationController {
             presentation.detents = [.medium(), .large()]
             presentation.prefersGrabberVisible = true
         }
         // The medium sheet must show its first cached row inside 150 ms.
+        store.setAnswerCover(.commands, true)
         present(sheet, animated: false)
         Task { await store.slash.refresh(session: store.client.session) }
     }
     private func insertSlash(_ entry: TalkSlashEntry) {
         guard entry.selectable else { return }
         input.unmarkText()
-        store.saveDraft(input.text ?? "")
+        guard mergeAgyDraftIntoInput() else { return }
+        store.saveDraft(store.fullDraft(typed: input.text ?? ""))
         store.insertSlash(entry)
-        input.text = store.draft
+        input.text = store.shownDraft(store.draft)
         input.selectedRange = NSRange(location: (input.text as NSString).length, length: 0)
         textViewDidChange(input)
         input.becomeFirstResponder()
     }
-    private func updateSelectionStrip() {
+    private func updateSelectionStrip(lengthNotice: String?) {
         let entries = store.questionOpen ? [] : store.slash.inline(input.text ?? "")
-        let hint = store.questionOpen ? TalkSelectCopy.selectionFirst : store.slash.entry(for: input.text ?? "").flatMap { $0.category == .arg ? $0.argHint : nil }
-        let signature = (hint ?? "") + entries.map { $0.id + $0.call + $0.line }.joined(separator: "|")
+        let hint = store.questionOpen ? (store.answerInputHint == nil ? TalkSelectCopy.selectionFirst : nil)
+            : store.slash.entry(for: input.text ?? "").flatMap { $0.category == .arg ? $0.argHint : nil }
+        let pendingHint = store.fullDraft(typed: input.text).isEmpty ? nil : store.pendingInputNotice
+        let messages = [lengthNotice, store.selectionResult, hint, pendingHint].map { $0 ?? "" }.joined(separator: "|")
+        let signature = messages + entries.map { $0.id + $0.call + $0.line }.joined(separator: "|")
         guard signature != selectionSignature else { return }
         selectionSignature = signature
         for child in selectionStrip.arrangedSubviews { selectionStrip.removeArrangedSubview(child); child.removeFromSuperview() }
+        if let lengthNotice {
+            let label = UILabel()
+            label.text = lengthNotice; label.accessibilityLabel = lengthNotice
+            label.font = .preferredFont(forTextStyle: .caption1)
+            label.textColor = .secondaryLabel; label.numberOfLines = 0
+            label.adjustsFontForContentSizeCategory = true
+            label.accessibilityIdentifier = "talk.length"
+            selectionStrip.addArrangedSubview(label)
+        }
+        if let pendingHint {
+            let label = UILabel()
+            label.text = pendingHint; label.font = .preferredFont(forTextStyle: .caption1)
+            label.textColor = .secondaryLabel; label.numberOfLines = 0
+            label.accessibilityIdentifier = "talk.pendingInput"
+            selectionStrip.addArrangedSubview(label)
+        }
+        if let result = store.selectionResult {
+            let label = UILabel()
+            label.text = result; label.accessibilityLabel = result
+            label.font = .preferredFont(forTextStyle: .caption1)
+            label.textColor = .secondaryLabel; label.numberOfLines = 0
+            label.adjustsFontForContentSizeCategory = true
+            label.accessibilityIdentifier = "talk.selectionResult"
+            selectionStrip.addArrangedSubview(label)
+        }
         if let hint {
             let label = UILabel()
             label.text = hint; label.font = .preferredFont(forTextStyle: .caption1)
@@ -405,38 +480,52 @@ import Observation
         }
         logger.info("native_evidence_action action=\(action, privacy: .public) session=\(self.store.sessionID, privacy: .public)")
     }
+    private var composerAgyIdentity: TalkAgyIdentity?
+    private var displayedKeyboard: TalkStore.KeyboardTarget?
+    private var composerShowsStop = false
+    private var showsStopAction: Bool {
+        guard store.workingForInterrupt else { return false }
+        let text = TalkSendText.normalize(store.fullDraft(typed: input.text)).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Antigravity may only accept an interrupt while working. Keep the next draft intact.
+        return text.isEmpty || (store.snapshot?.agent == "agy" && store.snapshot?.offersSend != true
+                                && store.snapshot?.offersInterrupt == true)
+    }
     @objc private func submit() {
         guard send.isEnabled else { return }
-        if (input.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            Task { await store.interrupt(); updateComposer() }
+        let displayedAgy = composerAgyIdentity
+        if displayedAgy != nil ? composerShowsStop : showsStopAction {
+            let target = displayedKeyboard
+            Task { await store.interrupt(displayedAgy: displayedAgy, target: target); updateComposer() }
             return
         }
+        if store.sharesAgyDraft, shownDraft != store.shownDraft(store.draft) {
+            updateComposer()
+            return
+        }
+        guard let target = displayedKeyboard, target == store.keyboardTarget else { updateComposer(); return }
         store.submitted(at: .now)
         input.unmarkText()
-        let text = input.text ?? ""
+        let text = store.fullDraft(typed: input.text ?? "")
         store.saveDraft(text)
+        let edit = store.editorRevision
+        send.isEnabled = false
         motion.talkSend()
-        Task { await store.submit(text); updateComposer() }
+        Task { await store.submit(text, displayedAgy: displayedAgy, target: target, edit: edit); updateComposer() }
     }
-    /// At most this many pictures get a row of their own; the rest are counted.
-    /// The strip sits above the input inside the composer, and the composer eats
-    /// the room from the bottom up, so its height has to be bounded by
-    /// construction rather than by how many pictures someone attached.
-    static let attachmentRowsShown = 3
+    /// The pictures sit side by side in one strip that scrolls sideways, each
+    /// with its own ×, at a fixed height whatever their number. Until
+    /// 2026-12-14 three had a row each and the rest were only counted; with the
+    /// paths out of the input, a fourth could not otherwise be taken off.
+    static let tileSide: CGFloat = 56
     private func rebuildAttachmentStrip() {
         for row in attachmentStrip.arrangedSubviews { attachmentStrip.removeArrangedSubview(row); row.removeFromSuperview() }
-        for record in store.attachments.prefix(Self.attachmentRowsShown) {
-            attachmentStrip.addArrangedSubview(attachmentRow(record))
-        }
-        let hidden = store.attachments.count - Self.attachmentRowsShown
-        if hidden > 0 {
-            let more = UILabel()
-            more.text = "ほか \(hidden) 枚"
-            more.font = .preferredFont(forTextStyle: .footnote)
-            more.adjustsFontForContentSizeCategory = true
-            more.textColor = .secondaryLabel
-            more.accessibilityIdentifier = "talk.attachment.more"
-            attachmentStrip.addArrangedSubview(more)
+        for tile in pictureRow.arrangedSubviews { pictureRow.removeArrangedSubview(tile); tile.removeFromSuperview() }
+        thumbRecords = [:]
+        let pictures = store.presentAttachments
+        seenAttachmentIDs = pictures.map(\.id)
+        if !pictures.isEmpty {
+            for record in pictures { pictureRow.addArrangedSubview(attachmentTile(record)) }
+            attachmentStrip.addArrangedSubview(pictureScroll)
         }
         if store.videos.isVisible {
             videoHeight.constant = (store.videos.hasPreview ? 150 : 0) + (store.videos.busy ? 38 : 0)
@@ -452,45 +541,107 @@ import Observation
         // the bottom of it. Empty means zero, said out loud.
         stripHeight.isActive = attachmentStrip.arrangedSubviews.isEmpty
     }
-    /// One attached picture: its small copy, its name, and the way to take it
-    /// off. Taking it off removes the path line from the draft as well.
-    private func attachmentRow(_ record: TalkStore.Attachment) -> UIView {
-        let row = UIStackView()
-        row.axis = .horizontal; row.spacing = 8; row.alignment = .center
-        row.accessibilityIdentifier = "talk.attachment"
+    private func buildPictureStrip() {
+        pictureScroll.showsHorizontalScrollIndicator = false
+        pictureScroll.translatesAutoresizingMaskIntoConstraints = false
+        pictureScroll.accessibilityIdentifier = "talk.attachment.list"
+        pictureRow.axis = .horizontal; pictureRow.spacing = 8; pictureRow.alignment = .bottom
+        pictureRow.translatesAutoresizingMaskIntoConstraints = false
+        pictureScroll.addSubview(pictureRow)
+        NSLayoutConstraint.activate([
+            pictureRow.leadingAnchor.constraint(equalTo: pictureScroll.contentLayoutGuide.leadingAnchor),
+            pictureRow.trailingAnchor.constraint(equalTo: pictureScroll.contentLayoutGuide.trailingAnchor),
+            pictureRow.topAnchor.constraint(equalTo: pictureScroll.contentLayoutGuide.topAnchor),
+            pictureRow.bottomAnchor.constraint(equalTo: pictureScroll.contentLayoutGuide.bottomAnchor),
+            pictureRow.heightAnchor.constraint(equalTo: pictureScroll.frameLayoutGuide.heightAnchor),
+            pictureScroll.heightAnchor.constraint(equalToConstant: Self.tileSide + 8)
+        ])
+    }
+    /// One attached picture: its small copy, which enlarges when tapped, and a
+    /// × on its corner that takes it off -- its hidden line in the draft too.
+    private func attachmentTile(_ record: TalkStore.Attachment) -> UIView {
+        let side = Self.tileSide
+        let tile = UIView()
+        tile.accessibilityIdentifier = "talk.attachment"
+        tile.translatesAutoresizingMaskIntoConstraints = false
         let thumb = UIImageView(image: record.thumbnail.flatMap(UIImage.init(data:)))
         thumb.contentMode = .scaleAspectFill; thumb.clipsToBounds = true
-        thumb.layer.cornerRadius = 8; thumb.backgroundColor = .tertiarySystemFill
+        thumb.layer.cornerRadius = 10; thumb.layer.cornerCurve = .continuous; thumb.backgroundColor = .tertiarySystemFill
+        thumb.layer.borderWidth = 0.5; thumb.layer.borderColor = UIColor.separator.resolvedColor(with: traitCollection).cgColor
         thumb.translatesAutoresizingMaskIntoConstraints = false
-        thumb.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        thumb.heightAnchor.constraint(equalToConstant: 44).isActive = true
         thumb.isAccessibilityElement = true
-        thumb.accessibilityLabel = "添付した画像"
+        let number = (store.presentAttachments.firstIndex { $0.id == record.id } ?? 0) + 1
+        thumb.accessibilityLabel = "添付した画像 \(number)"
+        thumb.accessibilityHint = "拡大して表示します"
+        thumb.accessibilityTraits = .image
         thumb.accessibilityIdentifier = "talk.attachment.thumb"
-        let name = UILabel()
-        name.text = FileOpen.name(record.path)
-        name.font = .preferredFont(forTextStyle: .footnote); name.adjustsFontForContentSizeCategory = true
-        name.textColor = .secondaryLabel; name.lineBreakMode = .byTruncatingHead
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        if record.thumbnail == nil { loadServerThumb(thumb, path: record.path) }
+        // Tapping the picture shows it large (owner 2026-12-14: it could not be enlarged).
+        thumb.isUserInteractionEnabled = true
+        thumb.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(enlargeAttachment(_:))))
+        thumbRecords[ObjectIdentifier(thumb)] = record.id
         var configuration = UIButton.Configuration.plain()
-        configuration.attributedTitle = AttributedString("外す", attributes: AttributeContainer([.font: UIFont.preferredFont(forTextStyle: .footnote)]))
-        configuration.baseForegroundColor = .label
-        configuration.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
+        configuration.image = UIImage(systemName: "xmark.circle.fill")
+        configuration.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
+            .applying(UIImage.SymbolConfiguration(paletteColors: [.white, UIColor.black.withAlphaComponent(0.62)]))
+        configuration.contentInsets = .zero
         let remove = UIButton(configuration: configuration, primaryAction: UIAction { [weak self] _ in
             guard let self else { return }
             self.store.removeAttachment(record.id)
             self.updateComposer()
         })
-        remove.accessibilityLabel = "添付を外す"
+        remove.accessibilityLabel = "画像 \(number) を外す"
         remove.accessibilityIdentifier = "talk.attachment.remove"
-        remove.setContentHuggingPriority(.required, for: .horizontal)
-        for child in [thumb, name, remove] { row.addArrangedSubview(child) }
-        // As tall as its thumbnail. Without this the row took whatever height it
-        // could get and three of them filled a third of the screen.
-        let height = row.heightAnchor.constraint(equalToConstant: 44)
-        height.priority = .defaultHigh
-        height.isActive = true
-        return row
+        remove.translatesAutoresizingMaskIntoConstraints = false
+        tile.addSubview(thumb); tile.addSubview(remove)
+        NSLayoutConstraint.activate([
+            tile.widthAnchor.constraint(equalToConstant: side + 8),
+            tile.heightAnchor.constraint(equalToConstant: side + 8),
+            thumb.leadingAnchor.constraint(equalTo: tile.leadingAnchor),
+            thumb.bottomAnchor.constraint(equalTo: tile.bottomAnchor),
+            thumb.widthAnchor.constraint(equalToConstant: side),
+            thumb.heightAnchor.constraint(equalToConstant: side),
+            remove.trailingAnchor.constraint(equalTo: tile.trailingAnchor),
+            remove.topAnchor.constraint(equalTo: tile.topAnchor),
+            remove.widthAnchor.constraint(equalToConstant: 26),
+            remove.heightAnchor.constraint(equalToConstant: 26)
+        ])
+        return tile
+    }
+    /// A row brought back with a saved draft has no small copy of its own: it is read from the server.
+    private func loadServerThumb(_ thumb: UIImageView, path: String) {
+        guard let url = FileOpen.contentURL(base: store.base, path: path) else { return }
+        let side = Self.tileSide
+        Task { [weak thumb] in
+            let image = await HermesImageLoader.shared.image(for: url.absoluteString, size: .init(CGSize(width: side, height: side), scale: 3, fill: true))
+            if let image, let thumb, thumb.image == nil { thumb.image = image }
+        }
+    }
+    private var thumbRecords: [ObjectIdentifier: String] = [:]
+    private var menuAttachable = false
+    @objc private func enlargeAttachment(_ gesture: UITapGestureRecognizer) {
+        guard let view = gesture.view as? UIImageView, let id = thumbRecords[ObjectIdentifier(view)] else { return }
+        if !enlargeAttachment(id: id, shown: view.image), view.image == nil,
+           let record = store.attachments.first(where: { $0.id == id }) {
+            // Its small copy could not be read (offline when the draft came back): try again.
+            loadServerThumb(view, path: record.path)
+        }
+    }
+    /// The attached picture, full screen: pinch and double-tap zoom as in the room.
+    /// The uploaded copy when the phone still has it; otherwise the server's.
+    @discardableResult
+    func enlargeAttachment(id: String, shown: UIImage? = nil) -> Bool {
+        guard presentedViewController == nil, let record = store.attachments.first(where: { $0.id == id }) else { return false }
+        let local = (record.image ?? record.thumbnail).flatMap(UIImage.init(data:))
+        let source = local == nil ? FileOpen.contentURL(base: store.base, path: record.path)?.absoluteString : ""
+        guard let image = local ?? shown, let source else { return false }
+        input.resignFirstResponder()
+        let viewer = UIHostingController(rootView: HermesPictureViewer(image: image, source: source, identifierPrefix: "talk.attachment")
+            .onDisappear { [weak store] in store?.setAnswerCover(.picker, false) })
+        viewer.modalPresentationStyle = .fullScreen
+        store.setAnswerCover(.picker, true)
+        present(viewer, animated: !UIAccessibility.isReduceMotionEnabled)
+        return true
     }
     /// A picture from the pasteboard, or from the picker, on its way to the
     /// same reduction and upload the photo picker has always used.
@@ -515,6 +666,7 @@ import Observation
         Task { await store.attachVideo(VideoSelection(provider: provider)); updateComposer() }
     }
     private func pickVideo() {
+        store.setAnswerCover(.picker, true)
         pickingVideo = true
         var config = PHPickerConfiguration(photoLibrary: .shared())
         config.filter = .videos; config.selectionLimit = 1
@@ -523,6 +675,7 @@ import Observation
         present(picker, animated: !UIAccessibility.isReduceMotionEnabled)
     }
     private func pickImage() {
+        store.setAnswerCover(.picker, true)
         pickingVideo = false
         var config = PHPickerConfiguration(photoLibrary: .shared())
         config.filter = .images; config.selectionLimit = 1
@@ -530,7 +683,9 @@ import Observation
         present(picker, animated: !UIAccessibility.isReduceMotionEnabled)
     }
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-        picker.dismiss(animated: !UIAccessibility.isReduceMotionEnabled)
+        picker.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak store] in
+            store?.setAnswerCover(.picker, false)
+        }
         guard let provider = results.first?.itemProvider else { return }
         if pickingVideo {
             adoptVideo(provider)
@@ -551,7 +706,8 @@ import Observation
     private func showPrompts() {
         let sheet = UIHostingController(rootView: TalkPromptHistoryView(store: store.prompts) { [weak self] text in
             self?.insertCommand(text)
-        })
+        }.onDisappear { [weak store] in store?.setAnswerCover(.prompts, false) })
+        store.setAnswerCover(.prompts, true)
         sheet.view.accessibilityIdentifier = "talk.prompts"
         present(sheet, animated: !UIAccessibility.isReduceMotionEnabled)
     }
@@ -564,25 +720,48 @@ import Observation
         textViewDidChange(input); input.becomeFirstResponder()
     }
     private func persistCommands() {
-        if !store.dryRun { UserDefaults.standard.set(commands, forKey: commandsKey) }
+        if !store.dryRun && !store.sessionID.isEmpty { UserDefaults.standard.set(commands, forKey: commandsKey) }
         rebuildMenu()
     }
     private func rebuildMenu() {
+        // The palette the "/" button used to open (owner 2026-12-14).
         var entries: [UIMenuElement] = [
-            UIAction(title: "写真を添付", image: UIImage(systemName: "photo"), attributes: store.canCompose ? [] : .disabled) { [weak self] _ in self?.pickImage() },
-            UIAction(title: "動画を選ぶ", image: UIImage(systemName: "video"), attributes: store.canCompose ? [] : .disabled) { [weak self] _ in self?.pickVideo() },
-            UIAction(title: "動画を貼り付け", image: UIImage(systemName: "doc.on.clipboard"),
-                     attributes: store.canCompose && TalkPaste.canPasteVideo() ? [] : .disabled) { [weak self] _ in self?.pasteImage(preferVideo: true) },
-            // Only metadata is asked here: reading the board itself would show
-            // the "pasted from" banner every time this menu is built.
-            UIAction(title: "画像を貼り付け", image: UIImage(systemName: "doc.on.clipboard"),
-                     attributes: store.canCompose && TalkPaste.canPasteImage() ? [] : .disabled) { [weak self] _ in self?.pasteImage() },
-            UIAction(title: "/compact", image: UIImage(systemName: "text.bubble")) { [weak self] _ in self?.insertCompact() },
-            // Every line the seat took is already recorded; the entry only
-            // appears once there is something to show.
-            UIAction(title: "よく使う文面", image: UIImage(systemName: "clock.arrow.circlepath"),
-                     attributes: hasPrompts ? [] : .disabled) { [weak self] _ in self?.showPrompts() }
+            UIAction(title: TalkSelectCopy.slash, image: UIImage(systemName: "command"),
+                     attributes: store.attaching || store.videos.busy ? .disabled : []) { [weak self] _ in self?.showSlash() }
         ]
+        guard menuAttachable else { attach.menu = UIMenu(children: entries); return }
+        if store.snapshot?.offersUpload != false {
+            entries += [
+                UIAction(title: "写真を添付", image: UIImage(systemName: "photo"), attributes: store.canAttach ? [] : .disabled) { [weak self] _ in self?.pickImage() },
+                UIAction(title: "動画を選ぶ", image: UIImage(systemName: "video"), attributes: store.canAttach ? [] : .disabled) { [weak self] _ in self?.pickVideo() },
+                // Only metadata is asked here: reading the board itself would
+                // show the "pasted from" banner every time the menu is built.
+                UIAction(title: "動画を貼り付け", image: UIImage(systemName: "doc.on.clipboard"),
+                         attributes: store.canAttach && TalkPaste.canPasteVideo() ? [] : .disabled) { [weak self] _ in self?.pasteImage(preferVideo: true) },
+                UIAction(title: "画像を貼り付け", image: UIImage(systemName: "doc.on.clipboard"),
+                         attributes: store.canAttach && TalkPaste.canPasteImage() ? [] : .disabled) { [weak self] _ in self?.pasteImage() }
+            ]
+        }
+        if store.slash.agent != "agy" || store.slash.entry(for: "/compact")?.selectable == true {
+            entries.append(UIAction(title: "/compact", image: UIImage(systemName: "text.bubble")) { [weak self] _ in self?.insertCompact() })
+        }
+        entries.append(UIAction(title: "よく使う文面", image: UIImage(systemName: "clock.arrow.circlepath"),
+                                attributes: hasPrompts ? [] : .disabled) { [weak self] _ in self?.showPrompts() })
+        if !store.failedDrafts.entries.isEmpty {
+            let copies = store.failedDrafts.entries.map { entry in
+                let status = entry.unconfirmed ? "届いたか確かめられませんでした" : "送れませんでした"
+                let preview = entry.text.replacingOccurrences(of: "\n", with: " ").prefix(24)
+                return UIMenu(title: "\(status)　\(preview)", children: [
+                    UIAction(title: "原文をコピー", image: UIImage(systemName: "doc.on.doc")) { _ in
+                        UIPasteboard.general.string = entry.text
+                    },
+                    UIAction(title: "控えを削除", attributes: .destructive) { [weak self] _ in
+                        self?.store.failedDrafts.remove(entry.id)
+                    }
+                ])
+            }
+            entries.append(UIMenu(title: "送れなかった文・届いたか分からない文", children: copies))
+        }
         for command in commands {
             let label = String(command.replacingOccurrences(of: "\n", with: " ").prefix(24))
             entries.append(UIMenu(title: label, children: [
@@ -590,8 +769,12 @@ import Observation
                 UIAction(title: "登録を解除", attributes: .destructive) { [weak self] _ in
                     guard let self else { return }
                     let alert = UIAlertController(title: "このクイックコマンドの登録を解除しますか？", message: label, preferredStyle: .alert)
-                    alert.addAction(UIAlertAction(title: "戻る", style: .cancel))
+                    self.store.setAnswerCover(.alert, true)
+                    alert.addAction(UIAlertAction(title: "戻る", style: .cancel) { [weak self] _ in
+                        self?.store.setAnswerCover(.alert, false)
+                    })
                     alert.addAction(UIAlertAction(title: "解除", style: .destructive) { [weak self] _ in
+                        self?.store.setAnswerCover(.alert, false)
                         self?.commands.removeAll { $0 == command }; self?.persistCommands()
                     })
                     self.present(alert, animated: !UIAccessibility.isReduceMotionEnabled)
@@ -599,25 +782,52 @@ import Observation
             ]))
         }
         let empty = input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        entries.append(UIAction(title: commands.count >= 12 ? "登録は12件まで" : "入力をクイックコマンドに登録",
-            image: UIImage(systemName: "bookmark"), attributes: empty || commands.count >= 12 ? .disabled : []) { [weak self] _ in
-                guard let self, !self.commands.contains(self.input.text) else { return }
+        let canRegister = !store.sessionID.isEmpty
+        let registerTitle = commands.count >= 12 ? "登録は12件まで" : "入力をクイックコマンドに登録"
+        entries.append(UIAction(title: canRegister ? registerTitle : "起動後にクイックコマンドを登録できます",
+            image: UIImage(systemName: "bookmark"), attributes: !canRegister || empty || commands.count >= 12 ? .disabled : []) { [weak self] _ in
+                guard let self, !self.store.sessionID.isEmpty, !self.commands.contains(self.input.text) else { return }
                 self.commands.append(self.input.text); self.persistCommands()
             })
         attach.menu = UIMenu(children: entries)
     }
+    private func mergeAgyDraftIntoInput() -> Bool {
+        let latest = store.shownDraft(store.draft)
+        guard store.sharesAgyDraft, latest != shownDraft, latest != input.text else { return true }
+        // A reply can prepend text while the current view is typing or still has marked text.
+        guard input.markedTextRange == nil else { return false }
+        let typed = input.text ?? ""
+        let addition = latest.hasSuffix(shownDraft) ? String(latest.dropLast(shownDraft.count)) : latest + "\n"
+        let caret = input.selectedRange
+        input.text = addition + typed
+        input.selectedRange = NSRange(location: caret.location + addition.utf16.count, length: caret.length)
+        return true
+    }
     func textViewDidChange(_ textView: UITextView) {
+        guard mergeAgyDraftIntoInput() else { return }
         // Defer programmatic restoration until Japanese marked text is committed.
         if input.markedTextRange == nil, let deferredDraft {
             self.deferredDraft = nil
             input.text = deferredDraft.isEmpty ? input.text : deferredDraft + (input.text.isEmpty ? "" : "\n" + input.text)
         }
-        store.saveDraft(textView.text)
+        store.saveDraft(store.fullDraft(typed: textView.text))
+        // A picture's path pasted or inserted as text has just become a row:
+        // take its line out of the input too, or the next edit would send it twice.
+        let shown = store.shownDraft(store.draft)
+        if input.markedTextRange == nil, shown != input.text {
+            // The caret keeps its place in the words: what was hidden before it is taken off it.
+            let text = input.text as NSString
+            let caret = min(input.selectedRange.location, text.length)
+            let before = (store.shownDraft(text.substring(to: caret)) as NSString).length
+            input.text = shown
+            input.selectedRange = NSRange(location: min(before, (shown as NSString).length), length: 0)
+        }
+        shownDraft = textView.text
         placeholder.isHidden = !textView.text.isEmpty
         updateComposer()
     }
     private func updateSendColor() {
-        let hasText = !input.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasText = !store.fullDraft(typed: input.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         send.configuration?.background.backgroundColor = hasText ? UIColor(named: "Accent") : .tertiarySystemFill
         send.configuration?.baseForegroundColor = hasText ? .white : .secondaryLabel
     }
@@ -632,8 +842,10 @@ import Observation
     }
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        stickToBottom()
+        scheduleTranscriptMount()
+        if view.window != nil, let scroll = transcriptScroll { scrolling.attach(scroll) }
         resizeInput()
+        composer.layer.shadowPath = UIBezierPath(roundedRect: composer.bounds, cornerRadius: composer.layer.cornerRadius).cgPath
         let guide = view.keyboardLayoutGuide.layoutFrame
         let value = "card=\(composer.frame) guide=\(guide) gap=\(guide.minY - composer.frame.maxY) body=\(host.view.frame)"
         if value != lastGeometry {

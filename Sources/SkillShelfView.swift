@@ -140,9 +140,12 @@ struct SkillShelfScreen: View {
                     if let snapshot {
                         categoryChips(snapshot, proxy: proxy)
                         if !snapshot.frequent.isEmpty {
-                            section(category: SkillCategory(id: "frequent", name: "よく使う", color: "#FFB800", symbol: "star.fill"),
-                                    skills: snapshot.frequent, total: snapshot.frequent.count, frequent: true)
-                                .id("frequent")
+                            let category = SkillCategory(id: "frequent", name: "よく使う", color: "#FFB800", symbol: "star.fill")
+                            let favorites = SkillShelfSection(category: category, skills: snapshot.frequent)
+                            let showAll = expanded.contains(favorites.id)
+                            section(category: category, skills: favorites.visible(mode: mode, expanded: showAll),
+                                    total: favorites.skills.count, remaining: favorites.remaining(mode: mode, expanded: showAll),
+                                    frequent: true).id(favorites.id)
                         }
                         ForEach(snapshot.sections) { shelf in
                             let skills = shelf.visible(mode: mode, expanded: expanded.contains(shelf.id))
@@ -212,8 +215,10 @@ struct SkillShelfScreen: View {
     private func categoryChips(_ snapshot: SkillShelfSnapshot, proxy: ScrollViewProxy) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                Button("よく使う") { proxy.scrollTo("frequent", anchor: .top) }
-                    .padding(.horizontal, 11).padding(.vertical, 6).background(Color.yellow, in: Capsule()).foregroundStyle(.black)
+                if !snapshot.frequent.isEmpty {
+                    Button("よく使う") { proxy.scrollTo("frequent", anchor: .top) }
+                        .padding(.horizontal, 11).padding(.vertical, 6).background(Color.yellow, in: Capsule()).foregroundStyle(.black)
+                }
                 ForEach(snapshot.sections) { shelf in
                     Button("\(shelf.category.name) \(shelf.skills.count)") { proxy.scrollTo(shelf.id, anchor: .top) }
                         .padding(.horizontal, 11).padding(.vertical, 6)
@@ -231,7 +236,7 @@ struct SkillShelfScreen: View {
             HStack(spacing: 8) {
                 SkillShelfCategoryMark(category: category)
                 Text(category.name).font(.headline)
-                Text(frequent ? "使った回数の順" : "\(total)").font(.caption).foregroundStyle(.secondary)
+                Text(frequent ? (skills.first.map { store.preferences.pins.contains($0.id) } == true ? "固定した順、次に使った回数の順" : "使った回数の順") : "\(total)").font(.caption).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             }.padding(.horizontal, 6).padding(.bottom, 9)
             LazyVStack(spacing: 0) {

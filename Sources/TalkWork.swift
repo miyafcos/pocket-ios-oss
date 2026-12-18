@@ -130,27 +130,61 @@ struct TalkWorkHistory: Sendable {
     private(set) var current: TalkWork?
     private(set) var completed: [TalkWork] = []
 
+    // A turn's match (including "none yet") survives polls. A new time
+    // window needs an initial search; later reads only inspect the page.
+    private var matched: [String: String] = [:]
+    private var pending: Set<String> = []
+    private(set) var placementChanged = false
+
     mutating func receive(_ activity: TalkActivity?, at now: Date, roomStartedAt: Date) {
         guard let activity, activity.state != .unknown else { current = nil; return }
         let work = TalkWork(activity: activity, receivedAt: now, fallbackStartedAt: roomStartedAt)
         current = work
+        let finished = activity.state == .idle && activity.toolCount > 0
         // A text-only interim answer can be followed by another tool in the same turn.
-        completed.removeAll { $0.id == work.id }
-        if activity.state == .idle && activity.toolCount > 0 { completed.append(work) }
+        let previous = completed.lastIndex { $0.id == work.id }
+        guard finished || previous != nil else { return }
+        placementChanged = true
+        let removed = previous.map { completed.remove(at: $0) }
+        if finished {
+            completed.append(work)
+            if removed?.startedAt != work.startedAt || removed?.finishedAt != work.finishedAt { pending.insert(work.id) }
+        } else {
+            matched[work.id] = nil
+            pending.remove(work.id)
+        }
     }
 
-    func placed(in events: [TalkEvent]) -> (answers: [String: TalkWork], unplaced: [TalkWork]) {
+    mutating func placed(in events: [TalkEvent], change: TalkTimeline.History.Change = .revised,
+                         previousCount: Int = 0) -> (answers: [String: TalkWork], unplaced: [TalkWork]) {
         var answers: [String: TalkWork] = [:]
         var unplaced: [TalkWork] = []
+        let added = max(0, events.count - previousCount)
         for work in completed {
-            let answer = events.last { event in
-                guard event.role == "assistant", !event.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      let at = event.date, let end = work.finishedAt else { return false }
-                return at >= work.startedAt && at <= end
+            let id = work.id
+            let candidates: ArraySlice<TalkEvent>
+            if pending.contains(id) || change == .revised {
+                matched[id] = nil
+                candidates = events[...]
+            } else if change == .appended {
+                candidates = events.suffix(added)
+            } else if change == .prepended && matched[id] == nil {
+                candidates = events.prefix(added)
+            } else { candidates = [] }
+            if !candidates.isEmpty, let end = work.finishedAt {
+                let start = work.startedAt
+                let answer = candidates.last { event in
+                    guard event.role == "assistant", !event.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          let at = event.date else { return false }
+                    return at >= start && at <= end
+                }
+                if let answer { matched[id] = answer.stableKey }
             }
-            if let answer { answers[answer.stableKey] = work }
+            if let key = matched[id] { answers[key] = work }
             else { unplaced.append(work) }
         }
+        pending.removeAll(keepingCapacity: true)
+        placementChanged = false
         return (answers, unplaced)
     }
 }

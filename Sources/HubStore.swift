@@ -3,6 +3,7 @@ import Observation
 import CryptoKit
 
 struct HubIndexSnapshot: Sendable {
+    let id = UUID()
     let items: [HubItem]
     let inbox: [HubInboxEntry]
 }
@@ -15,8 +16,11 @@ actor HubIndexCache {
     private var etags: [String: String] = [:]
     private var refreshed: Date?
     private var snapshot: HubIndexSnapshot?
-    private let names = ["search.json", "search.m1book.json", "inbox.json", "inbox.m1book.json"]
-    private let tagsName = "etags.json"
+    private var generation = 0
+    private var rewriteAll = false
+    enum Scope { case all, search, inbox }
+    private let names: [String]
+    private let tagsName: String
     private let session: URLSession?
     /// What to use when a test did not hand a session in: the pairing stub while
     /// a dry run is on, the shared session otherwise.
@@ -27,7 +31,12 @@ actor HubIndexCache {
     // a pull to refresh and a change of source both ask for the network anyway.
     static let refreshInterval: TimeInterval = 20
 
-    init(session: URLSession? = nil) { self.session = session }
+    init(session: URLSession? = nil, scope: Scope = .all) {
+        self.session = session
+        let search = ["search.json", "search.m1book.json"], inbox = ["inbox.json", "inbox.m1book.json"]
+        names = switch scope { case .all: search + inbox; case .search: search; case .inbox: inbox }
+        tagsName = scope == .inbox ? "inbox-etags.json" : "etags.json"
+    }
 
     private func directory(_ base: String) -> URL {
         let hash = SHA256.hash(data: Data(base.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -36,6 +45,7 @@ actor HubIndexCache {
     }
     func cached(base: String) -> HubIndexSnapshot? {
         if self.base == base { return snapshot }
+        generation += 1; rewriteAll = false
         self.base = base; raw = [:]; etags = [:]; refreshed = nil; snapshot = nil
         let readStart = HubPerf.now()
         for name in names { raw[name] = try? Data(contentsOf: directory(base).appendingPathComponent(name)) }
@@ -43,11 +53,15 @@ actor HubIndexCache {
         // can ask the server whether anything changed instead of re-reading it all.
         if let data = try? Data(contentsOf: directory(base).appendingPathComponent(tagsName)),
            let object = try? JSONSerialization.jsonObject(with: data), let stored = object as? [String: String] {
-            etags = stored
+            etags = stored.filter { names.contains($0.key) }
         }
         HubPerf.mark("cache.read", since: readStart, detail: "bytes=\(raw.values.reduce(0) { $0 + $1.count })")
         snapshot = try? decode(raw)
+        if snapshot == nil { etags = [:] }
         return snapshot
+    }
+    func current(base: String) -> HubIndexSnapshot? {
+        self.base == base ? snapshot : nil
     }
     // app.js shardUrls 769 / fetchJsonArray 778 / mergeById 806 / mergeInbox 825.
     func refresh(base: String, force: Bool = false) async throws -> HubIndexSnapshot? {
@@ -57,6 +71,10 @@ actor HubIndexCache {
             HubPerf.mark("net.refresh", since: netStart, detail: "skipped=1")
             return nil
         }
+        guard self.base == base else { return nil }
+        generation += 1
+        let request = generation
+        refreshed = nil
         let url = try APIClient(base: base).baseURL
         let names = self.names, session = self.effectiveSession
         // A validator is only worth sending while the bytes it validates are held.
@@ -81,7 +99,7 @@ actor HubIndexCache {
             for try await answer in group { result.append(answer) }
             return result
         }
-        guard self.base == base else { return nil }
+        guard self.base == base, request == generation else { return nil }
         var fetched: [String: Data] = [:]
         var nextTags = etags
         for (name, data, tag) in answers {
@@ -91,28 +109,38 @@ actor HubIndexCache {
         HubPerf.mark("net.refresh", since: netStart,
                      detail: "bytes=\(fetched.values.reduce(0) { $0 + $1.count }) notModified=\(names.count - fetched.count)")
         let bytes = raw.merging(fetched) { _, new in new }
-        etags = nextTags
-        refreshed = Date()
         let directory = directory(base)
-        guard bytes != raw || snapshot == nil else { writeTags(nextTags, to: directory); return nil }
-        let next = try decode(bytes)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        for (name, data) in fetched where raw[name] != data {
-            try data.write(to: directory.appendingPathComponent(name), options: .atomic)
+        let changed = bytes != raw || snapshot == nil
+        do {
+            let next = changed ? try decode(bytes) : nil
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if changed || rewriteAll {
+                // A crash between atomic shard writes must not leave old validators on new bytes.
+                try writeTags([:], to: directory)
+                let rewrite = rewriteAll
+                rewriteAll = true
+                for (name, data) in bytes where rewrite || raw[name] != data {
+                    try data.write(to: directory.appendingPathComponent(name), options: .atomic)
+                }
+            }
+            if changed || rewriteAll || nextTags != etags { try writeTags(nextTags, to: directory) }
+            rewriteAll = false
+            raw = bytes; etags = nextTags; refreshed = Date()
+            if let next { snapshot = next }
+            return next
+        } catch {
+            etags = [:]
+            throw error
         }
-        writeTags(nextTags, to: directory)
-        raw = bytes; snapshot = next
-        return next
     }
-    private func writeTags(_ tags: [String: String], to directory: URL) {
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? JSONSerialization.data(withJSONObject: tags, options: .sortedKeys)
+    private func writeTags(_ tags: [String: String], to directory: URL) throws {
+        try JSONSerialization.data(withJSONObject: tags, options: .sortedKeys)
             .write(to: directory.appendingPathComponent(tagsName), options: .atomic)
     }
     private func decode(_ bytes: [String: Data]) throws -> HubIndexSnapshot {
-        guard let search = bytes["search.json"] else { throw HubError.invalidResponse }
+        guard let primary = names.first, bytes[primary] != nil else { throw HubError.invalidResponse }
         let start = HubPerf.now()
-        let base = try HubJSON.rows(search).compactMap(HubItem.init(json:))
+        let base = try HubJSON.rows(bytes["search.json"]).compactMap(HubItem.init(json:))
         let extra = try HubJSON.rows(bytes["search.m1book.json"]).compactMap(HubItem.init(json:))
         let inbox = try HubJSON.rows(bytes["inbox.json"]).compactMap(HubInboxEntry.init(json:))
         let inboxExtra = try HubJSON.rows(bytes["inbox.m1book.json"]).compactMap(HubInboxEntry.init(json:))
@@ -154,16 +182,21 @@ struct HubPrefsTransport: Sendable {
     // keyed on a comparison that costs nothing.
     private(set) var indexRevision = 0
     private(set) var prefs = HubPrefs()
+    private var confirmed = HubPrefs()
+    private struct SavedPrefs: Codable { let confirmed: HubPrefs }
     private(set) var loading = false
     private(set) var prefsBusy = false
     private(set) var error: String?
     private(set) var offlineNotice: String?
     var saveError: String?
     private let defaults: UserDefaults
-    private let cache: HubIndexCache
+    let cache: HubIndexCache
+    private let inboxCache: HubIndexCache
+    @ObservationIgnored private var inboxTask: Task<Void, Never>?
     private let session: URLSession?
     private let testingReads: Bool
     private var loadedBase: String?
+    private var appliedIndex: UUID?
     private var revision = 0
     private var prefsRevision = 0
     private var offlineShown = false
@@ -171,6 +204,7 @@ struct HubPrefsTransport: Sendable {
     private(set) var pendingPrefs: [HubPendingPref] = []
     private var queuedNoticeShown = false
     private var flushing = false
+    private var pendingBatch = 0
     private let transport: HubPrefsTransport
     /// Injected transports run under test; the real one stays off there, as before.
     private let networkAllowed: Bool
@@ -187,23 +221,45 @@ struct HubPrefsTransport: Sendable {
         networkAllowed = transport != nil || !PocketStore.isTesting
         transportInjected = transport != nil
         self.session = session; self.testingReads = testingReads
-        cache = HubIndexCache(session: session)
+        cache = HubIndexCache(session: session, scope: .search)
+        inboxCache = HubIndexCache(session: session, scope: .inbox)
         // The shelf hangs off the machine this phone paired with; there is no
         // built-in hub address to fall back on any more.
         let machine = MachineStore.selected(defaults: defaults)
         base = machine?.resolvedHubOrigin.absoluteString ?? ""
         prefsBase = machine?.resolvedHubOrigin.absoluteString ?? ""
-        if defaults.string(forKey: "hub.prefs.cacheURL") == prefsBase,
-           let data = defaults.data(forKey: "hub.prefs.cache"),
-           let value = try? JSONDecoder().decode(HubPrefs.self, from: data) { prefs = value }
+        restorePrefs()
+    }
+    private func restorePrefs() {
         pendingPrefs = outbox.load()
+        confirmed = HubPrefs()
+        if defaults.string(forKey: "hub.prefs.cacheURL") == prefsBase,
+           let data = defaults.data(forKey: "hub.prefs.cache") {
+            if let saved = try? JSONDecoder().decode(SavedPrefs.self, from: data) {
+                confirmed = saved.confirmed
+            } else if let old = try? JSONDecoder().decode(HubPrefs.self, from: data) {
+                // Older caches included pending toggles. Recover their starting state once.
+                confirmed = old
+                for pending in pendingPrefs.reversed() {
+                    confirmed.fav.subtract(pending.addFav); confirmed.fav.formUnion(pending.delFav)
+                    confirmed.read.subtract(pending.addRead)
+                }
+                saveCache()
+            }
+        }
+        applyPending()
+    }
+    private func applyPending() {
+        prefs = confirmed
+        for pending in pendingPrefs { prefs.apply(pending.operation) }
     }
     func useMachine(_ machine: Machine?) {
         let next = machine?.resolvedHubOrigin.absoluteString ?? ""
         if next.isEmpty {
             revision += 1; prefsRevision += 1
             base = ""; prefsBase = ""; items = []; inbox = []; itemByID = [:]
-            prefs = HubPrefs(); loadedBase = nil; loading = false; prefsBusy = false
+            pendingPrefs = []; queuedNoticeShown = false
+            confirmed = HubPrefs(); prefs = HubPrefs(); loadedBase = nil; appliedIndex = nil; loading = false; prefsBusy = false
             error = nil; offlineNotice = nil; saveError = nil; offlineShown = false
         } else { try? setURLs(base: next, prefs: next) }
     }
@@ -213,12 +269,15 @@ struct HubPrefsTransport: Sendable {
         guard nextBase != self.base || nextPrefs != prefsBase else { return }
         revision += 1; prefsRevision += 1; loading = false; prefsBusy = false
         if nextBase != self.base {
-            items = []; inbox = []; itemByID = [:]; loadedBase = nil; error = nil; indexRevision += 1
+            items = []; inbox = []; itemByID = [:]; loadedBase = nil; appliedIndex = nil; error = nil; indexRevision += 1
         }
-        if nextPrefs != prefsBase { self.prefs = HubPrefs(); offlineShown = false; offlineNotice = nil; queuedNoticeShown = false }
+        if nextPrefs != prefsBase { offlineShown = false; offlineNotice = nil; queuedNoticeShown = false }
         self.base = nextBase; prefsBase = nextPrefs
-        pendingPrefs = outbox.load()
+        restorePrefs()
         saveError = nil
+    }
+    var waitingForDocument: Bool {
+        loading || (!base.isEmpty && appliedIndex == nil && error == nil)
     }
     func refresh(force: Bool = false) async {
         guard (!PocketStore.isTesting || testingReads), !base.isEmpty, !loading else { return }
@@ -231,11 +290,14 @@ struct HubPrefsTransport: Sendable {
             loadedBase = source
             if let saved { apply(saved) }
         }
+        refreshInbox(source: source, current: current, force: force)
         async let preferences: () = refreshPrefs()
         do {
-            let next = try await cache.refresh(base: source, force: force)
+            _ = try await cache.refresh(base: source, force: force)
+            // A canceled caller may have left a newer snapshot even on a 304 or a cache hit.
+            let latest = await cache.current(base: source)
             guard current == revision, !Task.isCancelled else { return }
-            if let next { apply(next) }
+            if let latest { apply(latest) }
             error = nil
         } catch {
             if current == revision && !Task.isCancelled { self.error = error.localizedDescription }
@@ -243,13 +305,35 @@ struct HubPrefsTransport: Sendable {
         await preferences
     }
     private func apply(_ value: HubIndexSnapshot) {
+        guard appliedIndex != value.id else { return }
+        appliedIndex = value.id
         if items != value.items {
             items = value.items
             itemByID = Dictionary(uniqueKeysWithValues: items.map { ($0.i, $0) })
             indexRevision += 1
         }
+    }
+    // The list has no inbox section. Keep its data warm without joining its
+    // network, decoding or disk failures to the visible search index.
+    private func refreshInbox(source: String, current: Int, force: Bool) {
+        inboxTask?.cancel()
+        inboxTask = Task { [weak self, inboxCache] in
+            guard !Task.isCancelled else { return }
+            let saved = await inboxCache.cached(base: source)
+            guard !Task.isCancelled, self?.revision == current else { return }
+            if let saved { self?.applyInbox(saved) }
+            do {
+                _ = try await inboxCache.refresh(base: source, force: force)
+                guard let latest = await inboxCache.current(base: source),
+                      !Task.isCancelled, self?.revision == current else { return }
+                self?.applyInbox(latest)
+            } catch { /* Keep the last available inbox. */ }
+        }
+    }
+    private func applyInbox(_ value: HubIndexSnapshot) {
         if inbox != value.inbox { inbox = value.inbox; indexRevision += 1 }
     }
+    deinit { inboxTask?.cancel() }
     // app.js normalizePrefs 333 / showOfflineOnce 1124 / syncPrefs 1137.
     func refreshPrefs() async {
         guard (networkAllowed || testingReads), prefsReachable, !prefsBusy else { return }
@@ -258,13 +342,11 @@ struct HubPrefsTransport: Sendable {
             let value = try await transport.get(prefsBase)
             guard current == revision, prefToken == prefsRevision, !prefsBusy else { return }
             // What is still waiting stays on screen over what the server has.
-            prefs = value
-            for pending in pendingPrefs { prefs.apply(pending.operation) }
-            saveCache()
+            confirmed = value; saveCache(); applyPending()
             // The server answered, so whatever was waiting can go now.
             if !pendingPrefs.isEmpty { await flushPendingPrefs() }
         } catch {
-            guard current == revision else { return }
+            guard current == revision, prefToken == prefsRevision, !prefsBusy else { return }
             showOfflineOnce()
         }
     }
@@ -274,7 +356,7 @@ struct HubPrefsTransport: Sendable {
         offlineNotice = "保存はこの端末のみ (ハブ未接続)"
     }
     private func saveCache() {
-        if let data = try? JSONEncoder().encode(prefs) {
+        if let data = try? JSONEncoder().encode(SavedPrefs(confirmed: confirmed)) {
             defaults.set(data, forKey: "hub.prefs.cache")
             defaults.set(prefsBase, forKey: "hub.prefs.cacheURL")
         }
@@ -293,38 +375,18 @@ struct HubPrefsTransport: Sendable {
     }
     private func merge(_ operation: HubPrefsMerge) async {
         guard networkAllowed, prefsReachable else { return }
-        prefsBusy = true; prefsRevision += 1; saveError = nil
-        let current = revision, before = prefs
-        prefs.apply(operation)
-        if !pendingPrefs.isEmpty {
-            // Behind the ones already waiting, so the server sees them in the order made.
-            enqueue(operation)
-            prefsBusy = false
-            await flushPendingPrefs()
-            return
-        }
-        defer { if current == revision { prefsBusy = false } }
-        do {
-            let value = try await transport.merge(prefsBase, operation)
-            guard current == revision else { return }
-            prefs = value; saveCache()
-        } catch {
-            guard current == revision else { return }
-            switch HubPrefsFailure.of(error) {
-            case .unreachable:
-                // The star stays; the write waits for Windows.
-                enqueue(operation)
-            case .refused:
-                // A refusal would be refused again: undo it, as shipment H1 requires.
-                prefs = before; saveCache(); saveError = "保存できなかった"; showOfflineOnce()
-            }
-        }
-    }
-
-    private func enqueue(_ operation: HubPrefsMerge) {
+        let current = revision
+        prefsBusy = pendingPrefs.isEmpty
+        if pendingPrefs.isEmpty { pendingBatch += 1 }
+        prefsRevision += 1; saveError = nil
         pendingPrefs.append(HubPendingPref(operation))
         outbox.save(pendingPrefs)
-        saveCache()
+        prefs.apply(operation)
+        await flushPendingPrefs()
+        if current == revision { prefsBusy = false }
+    }
+
+    private func showQueuedOnce() {
         if !queuedNoticeShown {
             queuedNoticeShown = true
             offlineNotice = ConnectionCopy.prefsQueued
@@ -335,33 +397,40 @@ struct HubPrefsTransport: Sendable {
     /// get through; drops one the server refuses and reads the server's state after.
     func flushPendingPrefs() async {
         guard networkAllowed, !flushing, !pendingPrefs.isEmpty else { return }
+        if await sendPendingPrefs(), !prefsBusy { await refreshPrefs() }
+    }
+
+    // Release the writer before awaiting a refusal read. A new star can arrive during that read.
+    private func sendPendingPrefs() async -> Bool {
         flushing = true
         defer { flushing = false }
-        let current = revision, base = prefsBase
-        var refused = false
+        var refusedRevision: Int?
         while let next = pendingPrefs.first {
-            do {
-                let value = try await transport.merge(base, next.operation)
-                guard current == revision, base == prefsBase else { return }
-                pendingPrefs.removeFirst()
-                outbox.save(pendingPrefs)
-                prefs = value
-                for pending in pendingPrefs { prefs.apply(pending.operation) }
+            let current = revision, base = prefsBase, batch = pendingBatch
+            let result: Result<HubPrefs, Error>
+            do { result = .success(try await transport.merge(base, next.operation)) }
+            catch { result = .failure(error) }
+            // A machine change can replace the queue, even with an identical first operation.
+            guard base == prefsBase, batch == pendingBatch, pendingPrefs.first == next else { continue }
+            switch result {
+            case .success(let value):
+                // After a round trip acknowledge only this write, never the old PC snapshot.
+                if current == revision { confirmed = value }
+                else { confirmed.apply(next.operation) }
                 saveCache()
-            } catch {
-                guard current == revision, base == prefsBase else { return }
-                if HubPrefsFailure.of(error) == .unreachable { return }
-                pendingPrefs.removeFirst()
-                outbox.save(pendingPrefs)
-                refused = true
+            case .failure(let error):
+                if HubPrefsFailure.of(error) == .unreachable { showQueuedOnce(); return false }
+                saveError = "保存できなかった"
+                refusedRevision = revision
             }
+            prefsRevision += 1
+            pendingPrefs.removeFirst()
+            outbox.save(pendingPrefs)
+            applyPending()
         }
         queuedNoticeShown = false
         if offlineNotice == ConnectionCopy.prefsQueued { offlineNotice = nil }
-        if refused {
-            saveError = "保存できなかった"
-            await refreshPrefs()
-        }
+        return refusedRevision == revision
     }
     func documentURL(_ item: HubItem) throws -> URL {
         let href = try HubRules.makeHref(item.p)

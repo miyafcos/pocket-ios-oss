@@ -66,6 +66,7 @@ struct AgentDesignRefreshTracker: Sendable {
     private let sleep: @Sendable (Double) async throws -> Void
     private var epoch = 0
     private var refreshTask: Task<Void,Never>?
+    private var refreshGeneration = 0
     private(set) var envelope: AgentDesignEnvelope?
     private(set) var selected: String
     private(set) var error: String?
@@ -91,6 +92,7 @@ struct AgentDesignRefreshTracker: Sendable {
         fromCache = envelope != nil
     }
     var catalog: AgentDesignCatalog? { envelope?.canInterpret == true ? envelope?.catalog : nil }
+    var showsCatalogSkeleton: Bool { envelope == nil && (loading || error == nil) }
     var canRefresh: Bool { envelope.map { ["ok","missing","broken"].contains($0.state) } == true && !closing && refreshState != .working }
     var canClose: Bool { envelope?.canInterpret == true && !closing }
     var findings: [AgentDesignFinding] { catalog?.findings ?? [] }
@@ -110,6 +112,9 @@ struct AgentDesignRefreshTracker: Sendable {
         if new.state == "broken", new.catalog == nil {
             new.catalog = cache.load(requestFolder)?.catalog ?? envelope?.catalog
         }
+        // Without any catalog the server reports an absolute path, but only
+        // the home alias is a valid creation request (also after a stale choice).
+        if new.state == "missing", new.folders.isEmpty { new.selected = "home" }
         envelope = new; selected = new.selected; fromCache = false; error = nil
         defaults.set(selected,forKey:preference)
         if new.canInterpret {
@@ -139,7 +144,7 @@ struct AgentDesignRefreshTracker: Sendable {
             receive(fresh,requestFolder:requestFolder)
         } catch {
             guard !Task.isCancelled, token == epoch else { return }
-            self.error = AgentDesignCopy.catalogFailure(error)
+            self.error = envelope == nil ? AgentDesignCopy.failure(error) : AgentDesignCopy.catalogFailure(error)
         }
     }
     func choose(_ folder: String) async {
@@ -177,32 +182,40 @@ struct AgentDesignRefreshTracker: Sendable {
         refreshTask = Task { await refresh() }
     }
     func refresh() async {
-        guard canRefresh, let transport else { return }
+        guard !Task.isCancelled, canRefresh, let transport else { return }
         refreshState = .working
-        let token = epoch
+        refreshGeneration += 1
+        let token = epoch, generation = refreshGeneration, folder = selected
+        func active() -> Bool {
+            !Task.isCancelled && token == epoch && generation == refreshGeneration && refreshState == .working
+        }
         let tracker = AgentDesignRefreshTracker(original:catalog?.generatedAt,started:clock())
         let deadline = Task {
             do { try await Task.sleep(for:.seconds(60)) } catch { return }
-            guard token == epoch, refreshState == .working else { return }
+            guard active() else { return }
             refreshState = .failed("PC から返事がありません")
             refreshTask?.cancel()
         }
         defer { deadline.cancel() }
         do {
-            try await transport.refresh(folder:selected)
-            while !Task.isCancelled, token == epoch, refreshState == .working {
+            try await transport.refresh(folder:folder)
+            while active() {
                 let remaining = 60 - (clock() - tracker.started)
                 if remaining <= 0 { refreshState = .failed("PC から返事がありません"); break }
                 try await sleep(min(2,remaining))
-                guard !Task.isCancelled, token == epoch else { return }
+                guard active() else { return }
                 await reload()
+                guard active() else { return }
                 guard envelope?.state != "unsupportedVersion" else { refreshState = .idle; break }
                 if let error { refreshState = .failed(error); break }
                 refreshState = tracker.result(generatedAt:catalog?.generatedAt,now:clock())
             }
         } catch {
-            if !Task.isCancelled, token == epoch { refreshState = .failed(AgentDesignCopy.failure(error)) }
+            if active() { refreshState = .failed(AgentDesignCopy.failure(error)) }
         }
     }
-    func stopRefresh() { refreshTask?.cancel(); refreshTask = nil; refreshState = .idle }
+    func stopRefresh() {
+        refreshGeneration += 1
+        refreshTask?.cancel(); refreshTask = nil; refreshState = .idle
+    }
 }

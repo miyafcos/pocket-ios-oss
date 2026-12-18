@@ -30,9 +30,21 @@ enum EvidenceMachineFixture {
         return defaults
     }
 
+    /// First-install evidence gets a new suite instead of deleting the paired
+    /// state of the shared installation. Reusing its UUID retains that test's
+    /// pairing across activation/relaunch, just as an ordinary installation does.
+    static func unpairedDefaults(arguments: [String]) -> UserDefaults? {
+        guard let flag = arguments.firstIndex(of: "-PocketEvidenceUnpaired"),
+              arguments.indices.contains(flag + 1), arguments[flag + 1] == "YES",
+              let index = arguments.firstIndex(of: "-PocketEvidenceSuite"),
+              arguments.indices.contains(index + 1), let id = UUID(uuidString: arguments[index + 1]) else { return nil }
+        return UserDefaults(suiteName: "PocketEvidenceUnpairedUI." + id.uuidString)
+    }
+
     static func defaults(arguments: [String] = ProcessInfo.processInfo.arguments,
                          storage: UserDefaults? = nil) -> UserDefaults {
         if storage == nil, let stub = stubDefaults() { return stub }
+        if storage == nil, let unpaired = unpairedDefaults(arguments: arguments) { return unpaired }
         guard let machine = machine(arguments: arguments) else { return storage ?? .standard }
         var suite = "PocketEvidenceMachineUI"
         if let index = arguments.firstIndex(of: "-PocketEvidenceSuite"),

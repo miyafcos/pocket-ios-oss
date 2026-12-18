@@ -36,7 +36,6 @@ struct HubListView: View {
         let results = model.results
         let visible = Array(results.prefix(rendered))
         let firstID = visible.first?.i
-        let unread = model.unread
         List {
             VStack(alignment: .leading, spacing: 4) {
                 chipBar {
@@ -77,30 +76,9 @@ struct HubListView: View {
             if let error = store.saveError {
                 Text(error).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
             }
-            if !unread.isEmpty {
-                Section("PCから届いた · \(unread.count)件") {
-                    // index.html #inbox .inbox-list 67: independently scrollable,
-                    // bounded inbox, so a large inbox does not hide all date groups.
-                    List(unread) { entry in
-                        if let item = store.itemByID[entry.i] {
-                            NavigationLink(value: Destination.hubDoc(item.i)) {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(item.t).font(.body).lineLimit(2)
-                                    if !entry.note.isEmpty { Text(entry.note).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
-                                }
-                            }
-                            .accessibilityIdentifier("hub.inbox.\(item.i)")
-                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                            .swipeActions {
-                                Button("読んだ") { Task { await store.markRead(item.i) } }.disabled(store.prefsBusy)
-                            }
-                        }
-                    }
-                    .listStyle(.plain).environment(\.defaultMinListRowHeight, 0)
-                    .frame(height: min(CGFloat(unread.count) * 62, 186))
-                    .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
-                }.accessibilityIdentifier("hub.inbox")
-            }
+            // The "PCから届いた" inbox section was removed on 2026-12-06
+            // (unused, and it sat above every date group). The inbox data, the
+            // model's unread list and markRead stay, so it can come back as a chip.
             if store.items.isEmpty && store.loading {
                 ProgressView("読み込んでいます")
             } else if results.isEmpty {

@@ -101,7 +101,8 @@ def main() -> None:
         original = draw()
         for scale, size in ((1, 32), (2, 64), (3, 96)):
             images[f"{name}.imageset/{name}-{scale}x.png"] = original.resize((size, size), Image.Resampling.LANCZOS)
-    for name, color in (("AppClaude", (193, 105, 64)), ("AppCodex", (69, 101, 183)), ("AppHybrid", (52, 139, 145))):
+    for name, color in (("AppClaude", (193, 105, 64)), ("AppCodex", (69, 101, 183)), ("AppHybrid", (52, 139, 145)),
+                        ("AppAntigravity", (92, 98, 168))):
         images[f"{name}.imageset/{name}.png"] = terminal_image(color, name == "AppHybrid")
     robot = robot_image()
     for scale, size in ((1, 40), (2, 80), (3, 120)):

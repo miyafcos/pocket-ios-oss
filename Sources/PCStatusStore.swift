@@ -69,6 +69,7 @@ import Observation
     var windowsDisplay: PCWindowsPayload? {
         windowsResult == .read ? windowsValue : windowsResult.usesPastSnapshot ? mirrorValue : nil
     }
+    var macSeatsStale: Bool { macResult.usesPastSnapshot || macDisplay?.collectionFailed == true }
     var macDisplay: PCMacSeatsPayload? {
         macResult == .read || macResult.usesPastSnapshot ? macValue : nil
     }
@@ -82,6 +83,11 @@ import Observation
     @discardableResult func refresh(_ endpoint: PCPollEndpoint, pocket: PocketStore) async -> Bool {
         guard !Task.isCancelled, (!PocketStore.isTesting || testingReads), !busy.contains(endpoint),
               !windowsBase.isEmpty else { return false }
+        if relayBase.isEmpty, endpoint == .macSeats || endpoint == .mirror {
+            if endpoint == .macSeats { macResult = .unreadable(HarnessEndpoint.missingMessage) }
+            finished[endpoint] = now()
+            return true
+        }
         busy.insert(endpoint)
         let current = revision
         defer {

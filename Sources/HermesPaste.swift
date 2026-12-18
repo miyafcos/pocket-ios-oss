@@ -6,6 +6,7 @@ import UIKit
 /// cannot be taught to; here the picture lands in `onImage` and any words that
 /// came with it go in at the cursor, the same as the talk composer.
 struct HermesComposerField: UIViewRepresentable {
+    @Environment(\.isEnabled) private var isEnabled
     @Binding var text: String
     let placeholder: String
     let identifier: String
@@ -23,6 +24,7 @@ struct HermesComposerField: UIViewRepresentable {
 
     func makeUIView(context: Context) -> ImagePasteTextView {
         let view = ImagePasteTextView()
+        view.isEditable = isEnabled
         view.backgroundColor = .clear
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
@@ -57,6 +59,7 @@ struct HermesComposerField: UIViewRepresentable {
 
     func updateUIView(_ view: ImagePasteTextView, context: Context) {
         context.coordinator.parent = self
+        if view.isEditable != isEnabled { view.isEditable = isEnabled }
         // A programmatic change (a send clearing the draft) lands; a person's
         // own typing is already there, and Japanese being composed is left alone.
         if view.markedTextRange == nil {

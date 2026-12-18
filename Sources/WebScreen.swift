@@ -9,6 +9,7 @@ struct WebScreen: View {
     /// Given for a sheet: 閉じる on the right and no back chevron.
     var close: (() -> Void)?
     @State private var loading = true
+    @State private var retry = 0
     @State private var error: String?
     @State private var chrome = ReaderChrome()
     @Environment(\.dismiss) private var dismiss
@@ -17,7 +18,7 @@ struct WebScreen: View {
         return { dismiss() }
     }
     var body: some View {
-        WebReader(url: url, loading: $loading, error: $error, chrome: chrome)
+        WebReader(url: url, loading: $loading, error: $error, chrome: chrome, retry: retry)
             // The retained Web surfaces are readers.
             .accessibilityIdentifier("web.screen")
             .readerChrome(chrome) {
@@ -31,7 +32,15 @@ struct WebScreen: View {
                 }
             } notice: {
                 if loading { ProgressView().padding(8).background(.regularMaterial, in: Capsule()) }
-                if let error { Text(error).font(.callout).padding().background(.regularMaterial) }
+                if let message = error {
+                    VStack(spacing: 8) {
+                        Text(message).font(.callout)
+                        if message == LegacyWebViewController.readFailure {
+                            Button("もう一度") { error = nil; loading = true; retry += 1 }
+                                .accessibilityIdentifier("web.retry")
+                        }
+                    }.padding().background(.regularMaterial)
+                }
             }
     }
 }
@@ -41,6 +50,7 @@ struct WebReader: UIViewControllerRepresentable {
     @Binding var loading: Bool
     @Binding var error: String?
     var chrome: ReaderChrome?
+    var retry = 0
 
     func makeUIViewController(context: Context) -> LegacyWebViewController {
         LegacyWebViewController(url: url, chrome: chrome) { busy, message in
@@ -48,7 +58,7 @@ struct WebReader: UIViewControllerRepresentable {
             error = message
         }
     }
-    func updateUIViewController(_ controller: LegacyWebViewController, context: Context) {}
+    func updateUIViewController(_ controller: LegacyWebViewController, context: Context) { controller.retry(retry) }
     static func dismantleUIViewController(_ controller: LegacyWebViewController, coordinator: ()) {
         controller.shutdown()
     }

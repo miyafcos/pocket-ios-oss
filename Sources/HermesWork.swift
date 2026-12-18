@@ -2,7 +2,8 @@ import Foundation
 
 /// The line Slack posts when the harness starts a tool call ("📚 Reading skill html-hub"),
 /// in parts. Hermes builds it with the same code that builds Slack's, so the room and the
-/// shows every tool as it runs, and that is what makes it feel connected).
+/// Slack DM say the same thing about the same call (the Slack DM shows every tool as it
+/// runs, and that is what makes it feel connected).
 struct HermesProgressLine: Decodable, Sendable, Equatable {
     var emoji: String = ""
     var text: String = ""

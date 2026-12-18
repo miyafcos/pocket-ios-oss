@@ -21,7 +21,7 @@ struct AgentDesignClient: AgentDesignTransport {
     }
     private func url(_ endpoint: String, query: [URLQueryItem] = []) throws -> URL {
         var c = URLComponents(url:root.appendingPathComponent(endpoint),resolvingAgainstBaseURL:false)!
-        if !query.isEmpty { c.queryItems = query }
+        if !query.isEmpty { c.setPocketQuery(query) }
         guard let url = c.url else { throw ClientError.invalidResponse }
         return url
     }

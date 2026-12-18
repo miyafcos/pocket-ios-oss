@@ -159,7 +159,7 @@ struct SkillSuggestClient: Sendable {
         client = try? SkillSuggestClient(base: base, session: session); self.onDone = onDone
     }
     func open() {
-        stop(); restoring = true
+        stop(); restoring = true; error = nil
         task = Task {
             await read()
             guard !Task.isCancelled else { return }
@@ -220,6 +220,12 @@ struct SkillSuggestClient: Sendable {
             do { try await Task.sleep(for: .seconds(2)) } catch { return }
             guard !Task.isCancelled else { return }
             await read()
+            // One more status read can recover a dropped poll. Never repeat a run.
+            if error != nil, status?.state == .running, !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard !Task.isCancelled else { return }
+                await read()
+            }
         }
     }
 }

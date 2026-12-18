@@ -40,13 +40,15 @@ enum PocketType {
     static let talkMark = 28.0
 }
 
-/// エージェントの行を色で区別する。本文にはアプリ共通の文字色を使う。
+/// Each agent's own colour, so a row is told apart by hue before its shape is
+/// read. Everything else stays the app's own ink.
 enum AgentLook {
     static func tint(_ mark: String) -> Color {
         switch mark {
         case "CC": Color(red: 0.85, green: 0.47, blue: 0.34)   // Claude's coral
         case "CX": Color(red: 0.04, green: 0.52, blue: 1.00)   // Codex, blue
         case "HX": Color(red: 0.32, green: 0.45, blue: 0.85)
+        case "AG": Color(red: 66.0 / 255, green: 133.0 / 255, blue: 244.0 / 255)
         default: .primary
         }
     }
@@ -54,6 +56,7 @@ enum AgentLook {
     static func plate(_ mark: String) -> Color {
         switch mark {
         case "CC", "CX", "HX": tint(mark).opacity(0.14)
+        case "AG": tint(mark).opacity(0.10)
         default: Color.primary.opacity(0.08)
         }
     }

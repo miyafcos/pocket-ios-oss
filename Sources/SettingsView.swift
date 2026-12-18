@@ -3,7 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var store: PocketStore
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage(PocketMetrics.sendKey) private var sendMetrics = true
+    @AppStorage(PocketMetrics.sendKey) private var sendMetrics = false
     @State private var deletingMachine: Machine?
 
     static func productKeys(_ quota: Quota?) -> [String] {
@@ -57,23 +57,24 @@ struct SettingsView: View {
             } else if store.settingsErrors["quota"] == nil {
                 Section("枠・アカウント") { ProgressView("読み込んでいます") }
             }
-            Section("知らせ") {
-                Toggle("返事待ちを知らせる", isOn: Binding(
-                    get: { PocketAlerts.shared.enabled },
-                    set: { value in
-                        PocketAlerts.shared.enabled = value
-                        if value { Task { await PocketAlerts.shared.ask() } } else { PocketAlerts.shared.setBadge(0) }
-                    }))
-                    .accessibilityIdentifier("settings.alerts")
-                Text("入れると iPhone に許可を聞きます。アプリを開いている間と、閉じた直後のしばらくは届きます。丸一日の見張りには届きません（本物の通知には Apple の有料登録が要ります）。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            PushSettingsSection()
             MotionSection(motion: store.motion)
             Section("計測") {
                 Toggle("計測を送る", isOn: $sendMetrics)
                     .accessibilityIdentifier("settings.metrics")
-                Text("待ち時間だけを記録して Win に送ります。メッセージの中身は送りません。")
+                Text("処理時間・時刻・端末モデル・回線種別・通信結果・障害情報を、登録したPCへ送ります。会話IDの一部を含みますが、メッセージ本文は含めません。初期設定はオフです。")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("このアプリについて") {
+                Link("サポート", destination: URL(string: "https://miyafcos.github.io/pocket/support.html")!)
+                Link("プライバシーポリシー", destination: URL(string: "https://miyafcos.github.io/pocket/privacy.html")!)
+                NavigationLink("オープンソースライセンス") {
+                    ScrollView {
+                        Text(Bundle.main.url(forResource: "CCPocketLicense", withExtension: "txt")
+                            .flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "")
+                            .font(.footnote).textSelection(.enabled).padding()
+                    }.navigationTitle("ライセンス")
+                }
             }
             Section("サーバー") {
                 LabeledContent("build", value: store.build?.build ?? "未取得")
@@ -112,7 +113,14 @@ struct SettingsView: View {
                 Button("キャンセル", role: .cancel) { deletingMachine = nil }
                     .accessibilityIdentifier("machine.delete.cancel")
             }
-        .refreshable { await store.refreshSettings() }
+        .refreshable {
+            await store.refreshSettings()
+            await PushRegistration.shared.refresh(base: store.base)
+        }
+        .task(id: "push:\(store.base):\(scenePhase == .active)") {
+            guard scenePhase == .active, !PocketStore.isTesting else { return }
+            await PushRegistration.shared.refresh(base: store.base)
+        }
         .task(id: "\(store.base):\(scenePhase == .active)") {
             guard scenePhase == .active, !PocketStore.isTesting else { return }
             // web/app.js QUOTA_CLIENT_TTL_MS, line 1907.

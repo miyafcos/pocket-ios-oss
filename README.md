@@ -6,7 +6,7 @@ English: A SwiftUI companion for mycmux with QR/HTTPS pairing and native convers
 
 ## 必要な環境
 
-macOS、Xcode 26系、XcodeGen 2.44.1以上、iOS 26、Swift 6が必要です。`project.yml` がプロジェクト定義です。署名は既定で無効で、development teamは空欄です。端末配布には利用者自身のApple開発者設定が必要です。
+macOS、Xcode 26系、XcodeGen 2.44.1以上、iOS 26、Swift 6が必要です。`project.yml` がプロジェクト定義です。署名は既定で無効で、development teamは空欄です。端末配布には利用者自身のApple開発者設定が必要です。プッシュ通知の権限設定（`Sources/PocketIOS.entitlements`）を使うには、利用者自身のApple Developer Programの登録とプロビジョニングが必要です。
 
 ```sh
 git clone https://github.com/miyafcos/pocket-ios-oss.git
@@ -29,9 +29,9 @@ xcodebuild -project PocketIOS.xcodeproj -scheme PocketIOS \
 
 ## 公開ソースの範囲
 
-私用Git履歴、実会話のfixture、AppShelf、署名情報、個人向け配布スクリプトは含めません。Activityの開発用stubは人工の空JSON、skillsの実測stubは無効です。アプリのbundle/logger IDは互換性のため保持しています。
+私用Git履歴、実会話のfixture、AppShelf、署名情報、個人向け配布スクリプトは含めません。Activityの開発用stubは人工の空JSON、skillsの実測stubは無効です。アプリのbundle/logger IDは互換性のため保持しています。この公開ソースは非公開版 pocket-ios の 87b87d9（2026-12-15）に基づく 2026-12-18 時点の版です。Desk画面のキャプチャ見本画像は含めていません。
 
-元画像の由来を確定できなかったアプリ標識3点とavatar3点は、独立した端末・ロボットの幾何画像へ置き換えました。独自symbolも盾と直剣の幾何パスに置き換えています。自作agent mark12点は生成器との全pixel一致を確認し、Pocketアイコンはプロジェクトの自作記録と照合しました。再生成の手順は [ASSET_SOURCES.md](ASSET_SOURCES.md) にあります。
+元画像の由来を確定できなかったアプリ標識4点とavatar3点は、独立した端末・ロボットの幾何画像へ置き換えました。独自symbolも盾と直剣の幾何パスに置き換えています。自作agent mark12点は生成器との全pixel一致を確認し、Pocketアイコンはプロジェクトの自作記録と照合しました。再生成の手順は [ASSET_SOURCES.md](ASSET_SOURCES.md) にあります。
 
 ## 検証
 

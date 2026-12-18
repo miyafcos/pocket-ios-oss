@@ -106,9 +106,14 @@ enum OutputTime: Decodable, Sendable {
     case text(String)
     case invalid
 
+    // Retain fractional milliseconds for ordering. Convert only at integer wire boundaries.
+    static func integer(_ milliseconds: Double) -> Int64? {
+        Int64(exactly: milliseconds.rounded(.towardZero))
+    }
+
     init(from decoder: Decoder) throws {
         let value = try decoder.singleValueContainer()
-        if let number = try? value.decode(Double.self) { self = .milliseconds(number) }
+        if let number = try? value.decode(Double.self), Self.integer(number) != nil { self = .milliseconds(number) }
         else if let text = try? value.decode(String.self) { self = .text(text) }
         else { self = .invalid }
     }

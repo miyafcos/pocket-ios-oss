@@ -1,8 +1,9 @@
 import Foundation
 
 enum Destination: Hashable {
+    case launchTalk(UUID)
     case talk(String), terminal(String), workspace(String), settings
-    case hub, hubDoc(String), background, search, skills, agentDesign
+    case hub, hubDoc(String), background, search, research, skills, agentDesign
     case files, fileFolder(base: String, step: FolderStep)
     // The harness is one assistant with a conversation of its own, not a seat
     // in a workspace. It gets its own destinations so nothing about it has to
@@ -14,16 +15,17 @@ enum Destination: Hashable {
         case .talk(let id): "/talk/\(id)"
         case .terminal(let id): "/term/\(id)"
         case .workspace(let id): "/ws/\(id)"
-        case .background, .search, .settings, .hub, .hubDoc, .files, .fileFolder, .hermes, .hermesRoom, .skills, .agentDesign: nil
+        case .launchTalk, .background, .search, .research, .settings, .hub, .hubDoc, .files, .fileFolder, .hermes, .hermesRoom, .skills, .agentDesign: nil
         }
     }
     var title: String {
         switch self {
-        case .talk: "トーク"
+        case .talk, .launchTalk: "トーク"
         case .terminal: "端末"
         case .workspace: "ワークスペース"
         case .background: "裏で動く席"
         case .search: "席を探す"
+        case .research: Copy.research
         case .settings: "設定"
         case .hub, .hubDoc: "成果物"
         case .skills: "スキル"
@@ -46,14 +48,22 @@ enum Destination: Hashable {
         return id
     }
 
+    static func talkUsesTerminalID(_ agent: String?) -> Bool {
+        agent == "codex" || agent == "agy"
+    }
+
+    private static func terminalDestination(_ row: SessionRow) -> Destination? {
+        guard let id = row.terminalSessionId, validID(id) else { return nil }
+        return talkUsesTerminalID(row.agent) ? .talk(id) : .terminal(id)
+    }
+
     // Agent seats share the native talk; shell tabs retain the raw terminal.
     static func tab(_ row: SessionRow) -> Destination? {
         let kind = Situation.firstNonempty(row.kind, row.type)
         guard row.lifecycle != "declared", row.duplicateId != true, row.linkable != false,
               kind != "web", kind != "browser" else { return nil }
         if let id = row.claudeSessionId, !id.isEmpty { return validID(id) ? .talk(id) : nil }
-        if let id = row.terminalSessionId, validID(id) { return row.agent == "codex" ? .talk(id) : .terminal(id) }
-        return nil
+        return terminalDestination(row)
     }
 
     // web/app.js layoutPaneRow, lines 2893-2900. An unresolved pane stays inert.
@@ -62,7 +72,7 @@ enum Destination: Hashable {
     static func pane(_ row: SessionRow) -> Destination? {
         guard row.lifecycle != "declared", row.duplicateId != true, row.linkable != false else { return nil }
         if let id = row.claudeSessionId, !id.isEmpty { return validID(id) ? .talk(id) : nil }
-        if let id = row.terminalSessionId, validID(id) { return row.agent == "codex" ? .talk(id) : .terminal(id) }
+        if let destination = terminalDestination(row) { return destination }
         if let children = row.tabs, children.count == 1, children[0].claudeSessionId == nil {
             return tab(children[0])
         }

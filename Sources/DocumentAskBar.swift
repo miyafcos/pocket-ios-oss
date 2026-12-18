@@ -4,13 +4,13 @@ struct DocumentAskBar: View {
     @Bindable var model: DocumentAsk
     @Bindable var pocket: PocketStore
     let close: () -> Void
-    let sent: (String, Destination) -> Void
+    let sent: (DocumentAskDelivery) -> Void
     @State private var referenceExpanded = false
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            if let error = model.error ?? model.validationError {
+            if let error = model.validationError ?? model.error ?? model.optionsError {
                 Text(error).font(.footnote).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16).padding(.vertical, 8)
@@ -19,18 +19,13 @@ struct DocumentAskBar: View {
             VStack(spacing: 6) {
                 HStack(spacing: 12) {
                     Menu {
-                        if !model.recentTargets.isEmpty {
-                            Section(Copy.documentAskRecent) {
-                                ForEach(model.recentTargets, id: \.self) { target in
-                                    Button(target.title(in: pocket.overview)) { model.select(target) }
-                                }
-                            }
+                        ForEach(DocumentAskTarget.allCases, id: \.self) { target in
+                            Button(target.title) { model.select(target) }
                         }
-                        Button(Copy.documentAskHarness) { model.select(.harness) }
                     } label: {
                         HStack(spacing: 6) {
                             Text(Copy.documentAskDestination).foregroundStyle(.secondary)
-                            Text(model.draft.target.title(in: pocket.overview)).lineLimit(1)
+                            Text(model.draft.target.title).lineLimit(1)
                             Image(systemName: "chevron.down").font(.caption.weight(.semibold))
                         }
                         .font(.subheadline.weight(.semibold))
@@ -39,7 +34,7 @@ struct DocumentAskBar: View {
                     }
                     .accessibilityIdentifier("doc.ask.target")
                     .accessibilityLabel(Copy.documentAskDestination)
-                    .accessibilityValue(model.draft.target.title(in: pocket.overview))
+                    .accessibilityValue(model.draft.target.title)
                     .disabled(model.sending)
                     Spacer(minLength: 0)
                     Button {
@@ -53,6 +48,15 @@ struct DocumentAskBar: View {
                     .accessibilityLabel(Copy.documentAskClose)
                     .accessibilityIdentifier("doc.ask.close")
                     .disabled(model.sending)
+                }
+                if let agent = model.agent {
+                    SeatEntrySpecPickers(agent: agent,
+                                         selection: Binding(get: { model.spec }, set: { model.selectSpec($0) }),
+                                         prefix: "doc.ask", compact: true)
+                        .disabled(model.sending)
+                } else if model.loadingOptions {
+                    ProgressView(Copy.seatEntryLoading).font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 HStack(alignment: .bottom, spacing: 8) {
                     TextField(Copy.documentAskPlaceholder,
@@ -68,17 +72,11 @@ struct DocumentAskBar: View {
                         .accessibilityLabel(Copy.documentAskPlaceholder)
                         .disabled(model.sending)
                     Button {
-                        let client = DocumentAskClient(base: model.base)
-                        let name = model.draft.target.title(in: pocket.overview)
                         Task {
-                            var destination = model.draft.target.destination
-                            if let notice = await model.send(targetName: name, using: { text, target in
-                                let receipt = try await client.sendReceipt(text, to: target)
-                                destination = receipt.destination
-                                return receipt.result
-                            }) {
+                            guard pocket.base == model.base else { return }
+                            if let delivery = await model.send(recent: pocket.recent), pocket.base == model.base {
                                 focused = false
-                                sent(notice, destination)
+                                sent(delivery)
                             }
                         }
                     } label: {
@@ -124,6 +122,10 @@ struct DocumentAskBar: View {
         }
         .background(.regularMaterial)
         .overlay(alignment: .top) { Divider() }
-        .task { await pocket.refreshOverview() }
+        .task {
+            if pocket.overview?.rows.isEmpty != false { await pocket.refreshOverview() }
+            let overview = pocket.overview
+            await model.load(workspaces: overview?.rows ?? [], activeWorkspaceID: overview?.activeWorkspaceId)
+        }
     }
 }

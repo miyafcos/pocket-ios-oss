@@ -48,6 +48,9 @@ enum SkillShelfStubFixture {
     private static func content(_ path:String)->(Data,String)? {
         let normalized = path.replacingOccurrences(of:"\\",with:"/")
         let name = FileOpen.name(path)
+        if name == "SKILL.md", normalized.contains("/cold-read/"), TalkLaunch.argument("-PocketStubLongSkill") == "YES" {
+            return (Data(("# Title" + String(repeating:"\n",count:20_000) + "end").utf8),"markdown")
+        }
         if name == "SKILL.md", normalized.contains("/cold-read/"),
            TalkLaunch.argument("-PocketStubLargestSkill") == "YES",
            let bytes = fixture("largest-skill.md") { return (bytes,"markdown") }
@@ -98,6 +101,9 @@ enum SkillShelfStubFixture {
             return .init(status:200,data:json(["path":path,"name":FileOpen.name(path),"parent":normalized == "C:/Users/test" ? NSNull() : "C:/Users/test","entries":entries,"count":entries.count,"truncated":false]))
         }
         guard url.path.hasSuffix("/api/file") || url.path.hasSuffix("/api/file/meta") else { return nil }
+        if url.path.hasSuffix("/api/file/meta"), ["C:/Users/test", "C:/Users/test/SkillRead"].contains(normalized) {
+            return .init(status: 400, data: json(["error": "fileIsDirectory"]))
+        }
         guard let (original,kind) = content(path) else { return .init(status:404,data:json(["error":"fileNotFound"])) }
         let bytes = TalkLaunch.argument("-PocketStubEmptyFile") == "YES" ? Data() : original
         if url.path.hasSuffix("/api/file/meta") {

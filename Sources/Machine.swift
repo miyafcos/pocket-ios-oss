@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 struct Machine: Codable, Identifiable, Equatable, Sendable {
     var id = UUID()
@@ -18,6 +19,45 @@ struct Machine: Codable, Identifiable, Equatable, Sendable {
         var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)!
         parts.path = "/"; parts.query = nil; parts.fragment = nil
         return parts.url!
+    }
+}
+
+/// Reuse the validated result while the serialized list is unchanged.
+final class SavedMachineLists: Sendable {
+    static let shared = SavedMachineLists()
+    private let decode: @Sendable (Data) throws -> [Machine]
+    init(decode: @escaping @Sendable (Data) throws -> [Machine] = { try JSONDecoder().decode([Machine].self, from: $0) }) {
+        self.decode = decode
+    }
+
+    // The list depends only on the exact bytes. Keep a small FIFO for alternating
+    // defaults suites. Missing data is empty and malformed data is decoded once.
+    private struct Entry: Sendable {
+        let data: Data
+        let result = OSAllocatedUnfairLock<[Machine]?>(initialState: nil)
+    }
+    private let entries = OSAllocatedUnfairLock(initialState: [Entry]())
+
+    func machines(from bytes: Data?) -> [Machine] {
+        guard let data = bytes else { return [] }
+        let entry = entries.withLock { entries -> Entry in
+            if let hit = entries.first(where: { $0.data == data }) { return hit }
+            let entry = Entry(data: data)
+            if entries.count == 4 { entries.removeFirst() }
+            entries.append(entry)
+            return entry
+        }
+        // Only concurrent readers of these same bytes wait for this decode.
+        // Neither JSON parsing nor URL validation holds the list lock.
+        return entry.result.withLock { result in
+            if let result { return result }
+            let valid = ((try? decode(data)) ?? []).filter {
+                (try? APIClient(base: $0.baseURL.absoluteString)) != nil &&
+                ($0.hubOrigin == nil || (try? APIClient(base: $0.hubOrigin!.absoluteString)) != nil)
+            }
+            result = valid
+            return valid
+        }
     }
 }
 
@@ -40,13 +80,8 @@ struct Machine: Codable, Identifiable, Equatable, Sendable {
         currentID = machines.first(where: { $0.id == savedID })?.id ?? machines.first?.id
         persist()
     }
-    nonisolated static func saved(defaults: UserDefaults = .standard) -> [Machine] {
-        guard let data = defaults.data(forKey: "pocket.machines"),
-              let machines = try? JSONDecoder().decode([Machine].self, from: data) else { return [] }
-        return machines.filter {
-            (try? APIClient(base: $0.baseURL.absoluteString)) != nil &&
-            ($0.hubOrigin == nil || (try? APIClient(base: $0.hubOrigin!.absoluteString)) != nil)
-        }
+    nonisolated static func saved(defaults: UserDefaults = .standard, using lists: SavedMachineLists = .shared) -> [Machine] {
+        lists.machines(from: defaults.data(forKey: "pocket.machines"))
     }
     nonisolated static func selected(defaults: UserDefaults = .standard) -> Machine? {
         let machines = saved(defaults: defaults)

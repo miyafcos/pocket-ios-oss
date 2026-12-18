@@ -1,6 +1,16 @@
 import SwiftUI
 import UIKit
 
+extension URLComponents {
+    /// The server uses parse_qs. Escape only literal plus signs left by Foundation.
+    mutating func setPocketQuery(_ items: [URLQueryItem]) {
+        queryItems = items
+        if let encoded = percentEncodedQuery, encoded.contains("+") {
+            percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+        }
+    }
+}
+
 // Metadata and original paths are preserved at the file entry point.
 // FileRouteContent renders Markdown, code, PDF, images and Office files using
 // native components; only HTML and SVG need a read-only WKWebView.
@@ -32,7 +42,7 @@ enum FileOpen {
         guard let api = try? APIClient(base: base) else { return nil }
         var parts = URLComponents(url: api.baseURL.appendingPathComponent("api").appendingPathComponent("file"),
                                   resolvingAgainstBaseURL: false)
-        parts?.queryItems = [.init(name: "path", value: path)]
+        parts?.setPocketQuery([.init(name: "path", value: path)])
         return parts?.url
     }
     static func size(_ bytes: Int) -> String {
@@ -101,6 +111,7 @@ enum FileRoute: Identifiable, Hashable {
 /// only place it is said at all - a plain GET throws the body away with the
 /// status, so these two read it back.
 enum FileFault {
+    static let protectedBinary = "鍵らしい名前のため、端末では開けません。"
     private struct Body: Decodable { var error: String? }
     static func code(_ data: Data) -> String? {
         (try? JSONDecoder().decode(Body.self, from: data))?.error
@@ -179,6 +190,7 @@ enum FileFetch {
                 route = .reader(url, name)
             } else { route = .document(target) }
         } else {
+            guard !DocText.secretFile(path) else { route = .failure(FileFault.protectedBinary); return }
             do {
                 let (data, response) = try await DocViewerTransfer.get(url)
                 guard response.statusCode == 200 else { route = .failure(FileFault.message(data, status: response.statusCode)); return }
@@ -199,26 +211,24 @@ struct FileShareSheet: View {
 /// Talk links retain a sheet. Folder and skill pages use FileRouteContent in their stack.
 struct FileRouteView: View {
     let route: FileRoute
-    var originSessionID: String? = nil
     let onClose: () -> Void
     var body: some View {
         switch route {
         case .hand(let url, _): FileShareSheet(url: url)
         case .folder(let target): FolderSheet(target: target, onClose: onClose)
         default:
-            NavigationStack { FileRouteContent(route: route, originSessionID: originSessionID, close: onClose) }
+            NavigationStack { FileRouteContent(route: route, close: onClose) }
         }
     }
 }
 struct FileRouteContent: View {
     let route: FileRoute
-    var originSessionID: String? = nil
     var close: (() -> Void)? = nil
     var body: some View {
         switch route {
-        case .document(let target): DocViewerScreen(target: target, originSessionID: originSessionID, close: close)
+        case .document(let target): DocViewerScreen(target: target, close: close)
         case .page(let url, _), .reader(let url, _):
-            if let target = legacyTarget(url) { DocViewerScreen(target: target, originSessionID: originSessionID, close: close) }
+            if let target = legacyTarget(url) { DocViewerScreen(target: target, close: close) }
             else { ContentUnavailableView("開けませんでした", systemImage: "doc.questionmark") }
         case .hand(let url, let name): DocBinaryScreen(url: url, name: name, close: close)
         case .folder(let target): FolderScreen(base: target.base, step: .init(path: target.path, name: target.name), close: close)

@@ -81,12 +81,15 @@ struct AgentDesignDocumentScreen: View {
     private var item: AgentDesignItem? { model.catalog?.items.first { $0.id == itemID } }
     var body: some View {
         ScrollView {
-            VStack(alignment:.leading,spacing:12) {
+            LazyVStack(alignment:.leading,spacing:12) {
                 if let error { Text(error).foregroundStyle(.orange) }
                 else if let document {
                     Text(item?.path ?? "不明").font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                     if document.body == nil { Text("本文は PC だけ").foregroundStyle(.secondary) }
-                    else if let markdown { DocMarkdownContent(document:markdown,state:reader,textSize:textSize) }
+                    else if let markdown {
+                        DocFrontMatterPanel(document:markdown.frontMatter)
+                        DocMarkdownContent(document:markdown,state:reader,textSize:textSize)
+                    }
                     else { CodeViewerContent(lines:lines,state:reader,textSize:textSize) }
                 } else { ProgressView("本文を読んでいます") }
             }.frame(maxWidth:.infinity,alignment:.leading).padding(16)
@@ -215,6 +218,7 @@ struct AgentDesignCloseSheet: View {
     let finding: AgentDesignFinding
     let onClosed: () -> Void
     @State private var reason = ""
+    @State private var submitting = false
     @FocusState private var reasonFocused: Bool
     @State private var error: String?
     @Environment(\.dismiss) private var dismiss
@@ -223,22 +227,24 @@ struct AgentDesignCloseSheet: View {
             Form {
                 Section("理由 (必ず書く・1,000 字まで)") {
                     Color.clear.frame(height:110).overlay {
-                        TextEditor(text:$reason).focused($reasonFocused).accessibilityIdentifier("agentdesign.close.reason")
+                        TextEditor(text:$reason).disabled(submitting).focused($reasonFocused).accessibilityIdentifier("agentdesign.close.reason")
                     }.clipped()
                     Text("\(reason.trimmingCharacters(in:.whitespacesAndNewlines).unicodeScalars.count) / 1,000 字").font(.caption).foregroundStyle(.secondary)
                 }
                 Section { Text("閉じた理由と日時は PC の mycmux と同じ記録に入り、PC でも iPhone でも指摘に出なくなります。").font(.caption).foregroundStyle(.secondary) }
                 if let error { Section { Text(error).foregroundStyle(.orange).accessibilityIdentifier("agentdesign.close.error") } }
                 Section {
-                    Button("閉じる") {
+                    Button(submitting ? "閉じています" : "閉じる") {
+                        guard !submitting, let submitted = AgentDesignModel.validReason(reason) else { return }
+                        submitting = true; reasonFocused = false; error = nil
                         Task {
-                            do { try await model.close(finding,reason:reason); onClosed() }
-                            catch { self.error = AgentDesignCopy.failure(error) }
+                            do { try await model.close(finding,reason:submitted); onClosed() }
+                            catch { self.error = AgentDesignCopy.failure(error); submitting = false }
                         }
-                    }.disabled(AgentDesignModel.validReason(reason) == nil || !model.canClose).accessibilityIdentifier("agentdesign.close.submit")
-                    Button("やめる",role:.cancel) { dismiss() }
+                    }.disabled(submitting || AgentDesignModel.validReason(reason) == nil || !model.canClose).accessibilityIdentifier("agentdesign.close.submit")
+                    Button("やめる",role:.cancel) { dismiss() }.disabled(submitting)
                 }
-            }.navigationTitle("意図どおりとして閉じる").navigationBarTitleDisplayMode(.inline).interactiveDismissDisabled(model.closing)
+            }.navigationTitle("意図どおりとして閉じる").navigationBarTitleDisplayMode(.inline).interactiveDismissDisabled(submitting || model.closing)
                 .toolbar { ToolbarItemGroup(placement:.keyboard) { Spacer(); Button("完了") {
                     reasonFocused = false
                 } } }

@@ -65,10 +65,21 @@ enum HubDocSecurity {
         JSON.stringify({
           overlayIsNull: document.getElementById("aihub-docview") === null,
           docviewResourceCount: performance.getEntriesByType("resource").filter(x => x.name.includes("docview.js")).length,
-          readyState: document.readyState,
-          url: location.href
+          readyState: document.readyState
         })
         """
+    // Never publish arbitrary strings supplied by a page or by WebKit.
+    private struct Audit: Codable {
+        let overlayIsNull: Bool
+        let docviewResourceCount: Int
+        let readyState: String
+    }
+    static func publicAudit(_ value: String?) -> String {
+        guard let value, let audit = try? JSONDecoder().decode(Audit.self, from: Data(value.utf8)),
+              ["loading", "interactive", "complete"].contains(audit.readyState),
+              let data = try? JSONEncoder().encode(audit) else { return "audit-error" }
+        return String(decoding: data, as: UTF8.self)
+    }
     static func isDocument(_ url: URL, origin: String) -> Bool {
         url.scheme == "https" && WebReaderPolicy(url: url).origin == origin && url.path.hasPrefix("/docs/")
     }
@@ -81,6 +92,7 @@ enum HubDocSecurity {
     var error: String?
     var documentTitle = ""
     var currentURL: URL?
+    var failedPage: URL?
     var currentID: String
     @ObservationIgnored weak var controller: HubDocViewController?
     // Stamped when the screen is created, marked when the first load finishes.
@@ -110,9 +122,15 @@ struct HubDocView: View {
         Group {
             if let initial = store.itemByID[id], let url = try? store.documentURL(initial) {
                 HubDocRepresentable(url: url, state: state, store: store).id(url)
-            } else if store.loading || store.items.isEmpty && store.error == nil {
+            } else if store.waitingForDocument {
                 ProgressView("読み込んでいます")
-            } else { Text(store.error ?? "見つからない。別の言葉でどうぞ").foregroundStyle(.secondary) }
+            } else {
+                VStack(spacing: 12) {
+                    Text(store.error ?? "成果物が見つかりません").foregroundStyle(.secondary)
+                    Button("もう一度") { Task { await store.refresh(force: true) } }
+                        .accessibilityIdentifier("hub.index.retry")
+                }
+            }
         }
         // The system bar is 44 points and stays; this one is 36 and goes away
         // while the page is read downward (2026-09-16, 上部の固定スペースが広すぎる).
@@ -130,11 +148,16 @@ struct HubDocView: View {
                 Button("共有", systemImage: "square.and.arrow.up") { state.controller?.share() }
                     .labelStyle(.iconOnly).frame(minWidth: 40, minHeight: ReaderBar<EmptyView>.height)
                     .accessibilityIdentifier("hub.share")
-                    .disabled(state.loading || state.sharing || state.controller == nil)
+                    .disabled(state.loading || state.sharing || state.failedPage != nil || state.controller == nil)
             }
         } notice: {
             if state.loading, store.itemByID[id] != nil {
                 ProgressView().padding(6).background(.regularMaterial, in: Capsule())
+            } else if state.failedPage != nil, let error = state.error {
+                HStack {
+                    Text(error)
+                    Button("もう一度") { state.controller?.retryPage() }.accessibilityIdentifier("hub.page.retry")
+                }.font(.footnote).padding(6).background(.regularMaterial)
             } else if let error = state.error ?? store.saveError {
                 Text(error).font(.footnote).padding(6).background(.regularMaterial)
             } else if let notice = store.offlineNotice {
@@ -245,30 +268,46 @@ private struct HubDocRepresentable: UIViewControllerRepresentable {
         }
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        state.loading = true; state.error = nil
+        state.loading = true; state.error = nil; state.failedPage = nil
         // A new page starts with its bar, whatever the last one was scrolled to.
         state.chrome.show()
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        state.loading = false; state.canGoBack = webView.canGoBack
+        state.loading = false; state.failedPage = nil; state.canGoBack = webView.canGoBack
         state.stamp.mark("doc.open")
         state.documentTitle = webView.title ?? ""
         state.currentURL = webView.url
         state.currentID = webView.url.flatMap { url in store.items.first(where: { "/" + $0.p == url.path })?.i } ?? ""
-        webView.evaluateJavaScript(HubDocSecurity.auditScript) { [weak self] value, error in
+        webView.evaluateJavaScript(HubDocSecurity.auditScript) { [weak self] value, _ in
             Task { @MainActor in
                 guard let self else { return }
-                let audit = value as? String ?? "audit-error: \(error?.localizedDescription ?? "unknown")"
+                let audit = HubDocSecurity.publicAudit(value as? String)
                 self.logger.info("docview audit=\(audit, privacy: .public)")
                 self.webView.accessibilityValue = audit
             }
         }
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        state.loading = false; state.error = error.localizedDescription
+        pageFailed(error, webView: webView)
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        pageFailed(error, webView: webView)
+    }
+    private func pageFailed(_ error: Error, webView: WKWebView) {
+        let failure = error as NSError
+        guard failure.domain != NSURLErrorDomain || failure.code != NSURLErrorCancelled else { return }
+        let url = failure.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+            ?? (failure.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap { URL(string: $0) }
+            ?? webView.url ?? initialURL
+        state.failedPage = HubDocSecurity.isDocument(url, origin: policy.origin) ? url : nil
         state.loading = false; state.error = error.localizedDescription
+    }
+    func retryPage() { retryPage { webView.load($0) } }
+    func retryPage(load: (URLRequest) -> Void) {
+        guard let url = state.failedPage, !state.loading,
+              HubDocSecurity.isDocument(url, origin: policy.origin) else { return }
+        state.loading = true; state.error = nil; state.failedPage = nil
+        load(PocketDevice.request(URLRequest(url: url)))
     }
     func share() {
         guard !state.sharing, let url = webView.url,
@@ -299,7 +338,7 @@ private struct HubDocRepresentable: UIViewControllerRepresentable {
                 let activity = UIActivityViewController(activityItems: [item], applicationActivities: nil)
                 activity.popoverPresentationController?.sourceView = view
                 present(activity, animated: true)
-                logger.info("share file=\(file.lastPathComponent, privacy: .public) copyLines=3")
+                logger.info("share copyLines=3")
             } catch { if !Task.isCancelled { state.error = "共有できなかった" } }
         }
     }

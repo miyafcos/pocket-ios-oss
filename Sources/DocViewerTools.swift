@@ -3,23 +3,45 @@ import Observation
 
 @MainActor @Observable final class DocReaderState {
     var showTOC = false; var showText = false; var showFind = false; var showRaw = false; var ask = false; var wrap = true
-    var query = ""; var matches: [Int] = []; var matchIndex = 0; var scrollTo: Int?
+    var query = ""; var matches: [Int] = []; var matchIndex = 0
+    private var searchBlock:Int?
+    private(set) var scrollRequest = 0
+    var scrollTo:Int? { didSet { scrollRequest &+= 1 } }
+    private var followedInitial = false
+    func followInitial(_ heading:String?,in document:DocMarkdownDocument?) {
+        guard !followedInitial, let heading, let document else { return }
+        followedInitial = true
+        scrollTo = document.headingID(heading)
+    }
     static let titles = ["小","標準","大","特大","最大"]
     static let factors = [0.85,1.0,1.15,1.3,1.5]
     func search(_ blocks: [DocMarkdownBlock]) {
-        matches = []
-        guard !query.isEmpty else { matchIndex = 0; return }
+        guard !query.isEmpty else { matches = []; matchIndex = 0; searchBlock = nil; return }
+        var found:[Int] = []
         for block in blocks {
             var remaining = block.text[...]
             while let range = remaining.range(of: query,options:.caseInsensitive) {
-                matches.append(block.id); remaining = remaining[range.upperBound...]
+                found.append(block.id); remaining = remaining[range.upperBound...]
             }
         }
-        matchIndex = 0; scrollTo = matches.first
+        let previous = searchBlock
+        let ordinal = previous.flatMap { matches.firstIndex(of:$0) }.map { matchIndex - $0 } ?? 0
+        matches = found; matchIndex = 0
+        guard !found.isEmpty else { return }
+        if let previous {
+            if let first = found.firstIndex(of:previous) {
+                matchIndex = min(first + ordinal,found.lastIndex(of:previous) ?? first)
+            } else {
+                matchIndex = found.indices.min { abs(found[$0] - previous) < abs(found[$1] - previous) } ?? 0
+            }
+        }
+        searchBlock = found[matchIndex]
+        if searchBlock != previous { scrollTo = searchBlock }
     }
     func move(_ direction: Int) {
         guard !matches.isEmpty else { return }
-        matchIndex = (matchIndex + direction + matches.count) % matches.count; scrollTo = matches[matchIndex]
+        matchIndex = (matchIndex + direction + matches.count) % matches.count
+        searchBlock = matches[matchIndex]; scrollTo = searchBlock
     }
 }
 struct DocReaderTools: View {

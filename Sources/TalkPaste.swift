@@ -71,17 +71,25 @@ struct TalkPaste {
 /// the board holds a picture, and pasting hands the picture to `onPasteImage`
 /// while any words that came with it are typed in at the cursor.
 final class ImagePasteTextView: UITextView {
+    var allowsMediaPaste = true
     var onPasteImage: ((UIImage) -> Void)?
     var onPasteVideo: ((NSItemProvider) -> Void)?
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)), TalkPasteboard.current.hasImages || TalkPasteboard.current.hasVideos { return true }
+        let board = TalkPasteboard.current
+        if action == #selector(paste(_:)), board.hasImages || board.hasVideos {
+            return allowsMediaPaste || board.hasStrings
+        }
         return super.canPerformAction(action, withSender: sender)
     }
 
     override func paste(_ sender: Any?) {
         let board = TalkPasteboard.current
         guard board.hasImages || board.hasVideos else { super.paste(sender); return }
+        guard allowsMediaPaste else {
+            if board.hasStrings, let text = board.readString(), !text.isEmpty { insertPastedText(text) }
+            return
+        }
         let paste = TalkPaste.take(board)
         if let text = paste.text { insertPastedText(text) }
         if let image = paste.image { onPasteImage?(image) }
@@ -134,5 +142,30 @@ enum TalkAttachmentLines {
     }
     static func contains(_ path: String, in draft: String) -> Bool {
         draft.components(separatedBy: "\n").contains { $0.trimmingCharacters(in: .whitespaces) == path }
+    }
+    static func count(_ path: String, in draft: String) -> Int {
+        draft.components(separatedBy: "\n").filter { $0.trimmingCharacters(in: .whitespaces) == path }.count
+    }
+    /// The draft as the input shows it: every line that is one of these paths
+    /// is left out, since the strip above the input already shows what is
+    /// attached (owner 2026-12-14: the path in the input was in the way).
+    static func hiding(_ paths: [String], in draft: String) -> String {
+        guard !paths.isEmpty else { return draft }
+        let hidden = Set(paths)
+        return draft.components(separatedBy: "\n")
+            .filter { !hidden.contains($0.trimmingCharacters(in: .whitespaces)) }
+            .joined(separator: "\n")
+    }
+    /// What the input shows, with the paths put back on lines of their own
+    /// after it: the text that is saved and sent. A path the input already
+    /// holds (pasted in, before its row hides it) is not added a second time,
+    /// so `hiding` undoes this exactly and nothing is sent twice.
+    static func showing(_ paths: [String], after typed: String) -> String {
+        var held: [String: Int] = [:]
+        for line in typed.components(separatedBy: "\n") { held[line.trimmingCharacters(in: .whitespaces), default: 0] += 1 }
+        return paths.reduce(typed) { draft, path in
+            if let count = held[path], count > 0 { held[path] = count - 1; return draft }
+            return adding(path, to: draft)
+        }
     }
 }

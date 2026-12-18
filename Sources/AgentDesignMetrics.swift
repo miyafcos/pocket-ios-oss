@@ -26,13 +26,17 @@ struct AgentDesignNavigationStyle: PrimitiveButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button {
             AgentDesignMetrics.shared.begin()
+            let base = store.base, path = store.navigationPath
             let navigate = {
+                guard store.base == base, store.navigationPath == path else { return }
                 var transaction = Transaction(animation:nil); transaction.disablesAnimations = true
                 withTransaction(transaction) { configuration.trigger() }
             }
             if !AgentDesignFastOpening.begin(base:store.base,then:navigate) { navigate() }
         } label: {
             configuration.label.foregroundStyle(Color("Accent"))
+                .frame(width: TopBarTools.height, height: TopBarTools.height)
+                .contentShape(Rectangle())
                 .background { if AgentDesignStub.active && TalkLaunch.evidenceFlag("-PocketMeasure") { AgentDesignTapProbe().frame(width:0,height:0) } }
         }.buttonStyle(.plain)
     }
@@ -83,6 +87,7 @@ struct AgentDesignPaintProbe: UIViewRepresentable {
         let content: Bool
         private let onPaint: (() -> Void)?
         private let destination: Bool
+        private weak var opening: HubOpeningCover?
         private var ticks = 0
         private var link: CADisplayLink?
         init(content: Bool,onPaint: (() -> Void)? = nil,destination: Bool = false) { self.content = content; self.onPaint = onPaint; self.destination = destination; super.init(frame:.zero); isUserInteractionEnabled = false; isAccessibilityElement = false }
@@ -90,9 +95,17 @@ struct AgentDesignPaintProbe: UIViewRepresentable {
         override func didMoveToWindow() {
             super.didMoveToWindow()
             link?.invalidate(); link = nil
-            guard window != nil else { return }
+            opening?.retire(); opening = nil
+            guard let window else { return }
+            if destination, let cover = AgentDesignFastOpening.cover, cover.window === window { opening = cover }
             ticks = 0
             let link = CADisplayLink(target:self,selector:#selector(framePainted)); link.add(to:.main,forMode:.common); self.link = link
+            // Offscreen or zero-sized probes may never receive two visible frames.
+            DispatchQueue.main.asyncAfter(deadline:.now() + 2) { [weak self, weak timer = self.link] in
+                guard let self, let timer, self.link === timer else { return }
+                timer.invalidate(); self.link = nil
+                self.opening?.retire(); self.opening = nil
+            }
         }
         @objc private func framePainted() {
             guard let window, !isHidden else { link?.invalidate(); link = nil; return }
@@ -100,7 +113,7 @@ struct AgentDesignPaintProbe: UIViewRepresentable {
             ticks += 1
             if ticks >= 2 {
                 AgentDesignMetrics.shared.painted(content:content)
-                if destination { AgentDesignFastOpening.destinationPainted() }
+                opening?.retire(); opening = nil
                 link?.invalidate(); link = nil; onPaint?()
             }
         }

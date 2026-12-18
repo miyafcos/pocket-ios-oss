@@ -90,7 +90,7 @@ enum Situation {
     // web/app.js situationTime, lines 3395-3398. Numeric values are milliseconds.
     static func situationTime(_ tab: SessionRow) -> Double? {
         switch tab.lastOutputAt {
-        case .milliseconds(let value): return value.isFinite ? value : nil
+        case .milliseconds(let value): return OutputTime.integer(value) != nil ? value : nil
         case .text(let value): return parseDate(value).map { $0.timeIntervalSince1970 * 1000 }
         default: return nil
         }

@@ -71,8 +71,11 @@ enum PocketStub {
         guard active else { return }
         URLProtocol.registerClass(PocketStubProtocol.self)
         AgentDesignStub.prepare()
+        SeatCloseStubFixture.prepare()
+        PushStubFixture.prepare()
         LaunchTalkStubFixture.prepare()
         PCStubFixture.prepare()
+        DeskStubFixture.prepare()
         wakeStart.withLock { $0 = Date() }
         talkRequests.withLock { $0 = 0 }
         stallScheduled.withLock { $0 = false }
@@ -87,6 +90,7 @@ enum PocketStub {
                                                 text: "保存済みの行 \($0)", cursor: $0) }
             TalkCache(base: base, sessionID: room).save(saved)
         }
+        TalkScrollStubFixture.seedCacheIfRequested()
     }
 
     private static func fileAnswer(_ request: URLRequest) -> (Int, String, Double)? {
@@ -114,16 +118,21 @@ enum PocketStub {
     }
 
     static func answer(_ request: URLRequest) -> (status: Int, body: String, delay: Double) {
+        if let reply = SeatCloseStubFixture.answer(request) { return reply }
+        if let reply = PushStubFixture.answer(request) { return reply }
+        if let reply = AntigravityStubFixture.answer(request) { return reply }
         if let reply = AppIdentityStubFixture.answer(request) { return reply }
         if let reply = AgentDesignStub.answer(request) { return reply }
         if let reply = TalkSelectStubFixture.answer(request) { return reply }
+        if let reply = TalkScrollStubFixture.answer(request) { return reply }
         if let reply = LaunchTalkStubFixture.answer(request) { return reply }
+        if let reply = DeskStubFixture.answer(request) { return reply }
         if let reply = PCStubFixture.answer(request) { return reply }
         let path = request.url?.path ?? ""
         let method = request.httpMethod ?? "GET"
         if request.value(forHTTPHeaderField: "X-Pocket-Native-Dry") == "YES", path.contains("/api/hermes/") {
             let payload: [String: Any]
-            if path.hasSuffix("/send") {
+            if path.hasSuffix("/send") || (method == "POST" && path.hasSuffix("/hermes/threads")) {
                 HermesDryTurn.restart()
                 payload = ["turnId": HermesDryTurn.id, "sessionId": hermesRoom]
             } else if path.hasSuffix("/approval") {
@@ -166,6 +175,14 @@ enum PocketStub {
                 default:
                     return (200, #"{"result":"delivered","seat":"ready"}"#, postDelay)
                 }
+            }
+            // A picture from the composer (the paste test, 2026-12-14): the server's path for it.
+            if method == "POST", path.hasSuffix("/api/upload") {
+                return (200, #"{"path":"C:/Users/test/pocket/_state/uploads/20261214/20261214T120000Z-0123abcd.jpg","bytes":1,"kind":"jpeg"}"#, postDelay)
+            }
+            // Stopping a held send (the bubble's やめる, 2026-12-11).
+            if method == "DELETE", path.hasSuffix("/api/reservations/stub-reservation") {
+                return (200, #"{"result":"canceled"}"#, postDelay)
             }
             return (404, #"{"error":"notFound"}"#, 0)
         }
@@ -238,6 +255,9 @@ enum PocketStub {
         if path.hasSuffix("/api/reservations") { return (200, #"{"reservations":[]}"#, getDelay) }
         // The harness room, with a picture on the row the phone sent: the shape the
         // pocket server answers once it keeps what a phone attached (2026-09-16).
+        if TalkLaunch.argument("-PocketStubHermesMany") == "YES", let many = hermesMany(path, now: now) {
+            return (200, many, getDelay)
+        }
         if path.hasSuffix("/api/hermes/threads") {
             return (200, """
             {"homeChatId":"D0STUB","threads":[{"id":"\(hermesRoom)","title":"画像のテスト","preview":"見える？画像",
@@ -312,6 +332,54 @@ enum PocketStub {
         return nil
     }
 
+    /// The harness as the phone showed it on 2026-10-25: a channel of rooms whose
+    /// previews carry Slack's `<url|label>` markup, and a long room of folded turns
+    /// ending on a short answer -- the shape that opened blank under its last line.
+    private static func hermesMany(_ path: String, now: Int64) -> String? {
+        let seconds = Double(now) / 1000
+        func json(_ object: Any) -> String {
+            String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+        }
+        if path.hasSuffix("/api/hermes/threads") {
+            let previews: [(String, String)] = [
+                ("iPhone アプリの動作確認", "一覧と会話の表示を確認してください。"),
+                ("確認待ちの表示を改善", "選択肢と送信先を確認してください。"),
+                ("公開ドキュメントの調査", "<https://example.test/docs|https://example.test/docs>  調べて"),
+                ("サンプルの構成確認", "<https://example.test/sample|サンプル> を確認して"),
+                ("新しい版の導入確認", "<https://example.test/releases|更新内容> を確認したい"),
+                ("コードのレビュー", "<https://example.test/code|コード> を見て &amp; 感想"),
+                ("<@U0STUB|サンプル担当> からの依頼", "<!here> 明日の件 <#C0STUB|general> で"),
+                ("添付画像の内容調査 #2", "調査 [Image attached at: /Users/example/cache/img_0123456789.png]"),
+            ]
+            let threads = previews.enumerated().map { index, item -> [String: Any] in
+                ["id": index == 0 ? hermesRoom : "stubhermes\(index + 1)", "title": item.0, "preview": item.1,
+                 "threadId": "17896000\(index).000100", "isRoot": false, "messageCount": 20 + index * 7,
+                 "lastActive": seconds - Double(index) * 5_400]
+            }
+            return json(["homeChatId": "D0STUB", "threads": threads])
+        }
+        guard path.contains("/api/hermes/thread/"), path.hasSuffix("/messages") else { return nil }
+        var messages: [[String: Any]] = []
+        var ts = seconds - 3_600
+        func add(_ role: String, _ text: String, tool: String? = nil) {
+            var row: [String: Any] = ["id": "m\(messages.count)", "role": role, "text": text, "timestamp": ts, "images": [String]()]
+            if let tool { row["toolName"] = tool }
+            messages.append(row)
+            ts += 7
+        }
+        for turn in 1...6 {
+            add("user", "確認 \(turn): 正本がどこかと、いまその木を触っている席があるかを見て。<https://example.com/pocket/\(turn)|資料 \(turn)>")
+            for call in 1...(turn * 3) { add("assistant", ""); add("tool", "{}", tool: call % 2 == 0 ? "terminal" : "read_file") }
+            add("assistant", "配信側を先に見る。")
+            add("tool", "{}", tool: "search_files")
+            add("assistant", "見た結果、正本は sample-app の main で、触っている席は 1 つ。\n変更は未コミットのまま残っているので、こちらでは触らない。")
+        }
+        add("user", "これは何の画面？")
+        for _ in 1...4 { add("assistant", ""); add("tool", "{}", tool: "read_file") }
+        add("assistant", "これは Web のポケットじゃなくて、iPhone アプリの選択画面だ。正本がどこかと、いまその木を触っている席があるかを見る。")
+        return json(["sessionId": hermesRoom, "activeTurnId": NSNull(), "messages": messages])
+    }
+
     static let talkPicture = "C:/Users/test/pocket/_state/uploads/20261015/20261015T120000Z-1234abcd.png"
     static let hermesRoom = "stubhermes1"
     static let hermesPicture = "0123456789abcdef.png"
@@ -367,16 +435,22 @@ final class PocketStubProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         let status: Int, body: Data, type: String, delay: Double
-        if let file = PocketStub.binary(copy) {
+        var imageHeaders: [String: String] = [:]
+        if let image = DeskStubFixture.image(copy) {
+            (status, body, type, delay) = (image.status, image.body, "image/png", image.delay)
+            imageHeaders = image.headers
+        } else if let file = PocketStub.binary(copy) {
             (status, body, type, delay) = (200, file.body, file.type, PocketStub.getDelay)
         } else {
             let answer = PocketStub.answer(copy)
             (status, body, type, delay) = (answer.status, Data(answer.body.utf8), "application/json", answer.delay)
         }
+        let headers = DeskStubFixture.headers(copy, body: body).merging(["Content-Type": type]) { _, value in value }
+            .merging(imageHeaders) { _, value in value }
         let finish = { [self] in
             guard !stopped.withLock({ $0 }) else { return }
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
-                                           headerFields: ["Content-Type": type])!
+                                           headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body)
             client?.urlProtocolDidFinishLoading(self)

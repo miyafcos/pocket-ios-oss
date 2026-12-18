@@ -81,6 +81,9 @@ struct SkillSuggestSheet: View {
                     if let error = model.error {
                         Text(error).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             .accessibilityIdentifier("skills.new.error")
+                        if model.status?.state == .running, !model.restoring {
+                            Button("状態を再確認") { model.open() }.accessibilityIdentifier("skills.new.retry")
+                        }
                     }
                     if !payload.autoSkills.isEmpty {
                         Button("案を作り直す") { model.run(redo: true) }

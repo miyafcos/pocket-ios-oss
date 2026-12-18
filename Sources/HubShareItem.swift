@@ -7,17 +7,17 @@ import UIKit
 /// セッションに貼って、その html について相談したい). Every other destination
 /// (ファイルに保存, メール, AirDrop, …) still gets the HTML file it always got.
 enum HubShareText {
-    static var windowsRoot: String {
-        UserDefaults.standard.string(forKey: "hub.windowsRoot") ?? ""
-    }
+    /// The hub's root on Windows. Given in the 2026-09-16 addendum of dispatch
+    /// 260917-pocket-share-copy: the folder the index row's `p`
+    /// ("docs/調査/2026/題名__id.html") is relative to. Nowhere else.
+    static var windowsRoot: String { UserDefaults.standard.string(forKey: "hub.windowsRoot") ?? "" }
 
     /// The index row's `p`, joined under the root with `\`. Leading slashes are
     /// dropped (a URL's path is "/docs/…", the index's `p` is "docs/…"); every
     /// other character, Japanese included, stays as it is.
     static func windowsPath(_ p: String) -> String {
-        guard !windowsRoot.isEmpty else { return "" }
         let segments = p.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map(String.init)
-        return ([windowsRoot] + segments).joined(separator: "\\")
+        return ([windowsRoot].filter { !$0.isEmpty } + segments).joined(separator: "\\")
     }
 
     /// The three lines コピー puts on the board, in this order: the title, the
@@ -28,7 +28,7 @@ enum HubShareText {
         let folded = title.replacingOccurrences(of: #"[\r\n\u2028\u2029]+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
         let shown = folded.isEmpty ? "ハブの資料" : folded
-        return ["成果物「\(shown)」", path, url.absoluteString].filter { !$0.isEmpty }.joined(separator: "\n")
+        return ["成果物「\(shown)」", path, url.absoluteString].joined(separator: "\n")
     }
 }
 

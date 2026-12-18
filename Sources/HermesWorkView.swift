@@ -6,6 +6,7 @@ private let workIndent = PocketType.talkMark + PocketLayout.gap
 /// The row that used to say only "考えています".
 ///
 /// Slack's DM shows every step of a turn as it happens, and that is what tells a person
+/// the harness is connected and working. The row says the newest
 /// step and how long the turn has run; a tap opens the whole record in place, in the
 /// order the Slack thread reads. Open or closed is remembered for the next turn.
 struct HermesLiveWork: View {
@@ -15,7 +16,7 @@ struct HermesLiveWork: View {
     @AppStorage("hermes.work.expanded") private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        HermesWorkDisclosure(expanded: expanded && work != nil) {
             Button {
                 withAnimation(.easeOut(duration: 0.18)) { expanded.toggle() }
             } label: {
@@ -25,11 +26,9 @@ struct HermesLiveWork: View {
             .accessibilityIdentifier(responding ? "hermes.responding" : "hermes.working")
             .accessibilityLabel(headline)
             .accessibilityHint(expanded ? "作業の記録を閉じます" : "作業の記録を開きます")
-            if expanded, let work {
-                HermesWorkLog(work: work, live: true)
-            }
+        } log: {
+            if let work { HermesWorkLog(work: work, live: true) }
         }
-        .padding(.leading, workIndent)
     }
 
     private var headline: String {
@@ -54,12 +53,51 @@ struct HermesLiveWork: View {
                         .font(PocketType.small.monospacedDigit()).foregroundStyle(.tertiary)
                 }
             }
-            Image(systemName: "chevron.down")
-                .font(PocketType.small).foregroundStyle(.tertiary)
-                .rotationEffect(.degrees(expanded ? 180 : 0))
+            HermesWorkChevron(expanded: expanded)
         }
-        .padding(.vertical, 6)
-        .contentShape(Rectangle())
+        .modifier(HermesWorkRowMetrics())
+    }
+}
+
+/// The work's row and, once opened, its log, as one piece: a full-width row the
+/// height of a list cell, the log unfolding inside the same rounded ground under a
+/// hairline. It replaces a small chip of grey text that had to be aimed at.
+struct HermesWorkDisclosure<Header: View, Log: View>: View {
+    let expanded: Bool
+    @ViewBuilder let header: Header
+    @ViewBuilder let log: Log
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            if expanded {
+                Divider().padding(.leading, 12)
+                log
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.leading, workIndent)
+    }
+}
+
+/// A list cell's disclosure mark: points right when closed, down when open.
+struct HermesWorkChevron: View {
+    let expanded: Bool
+    var body: some View {
+        Image(systemName: "chevron.right")
+            .font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            .rotationEffect(.degrees(expanded ? 90 : 0))
+    }
+}
+
+/// A list cell's height and side padding, so the whole row is the tap target.
+struct HermesWorkRowMetrics: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
     }
 }
 
@@ -69,28 +107,26 @@ struct HermesWorkSummary: View {
     @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        HermesWorkDisclosure(expanded: expanded) {
             Button {
                 withAnimation(.easeOut(duration: 0.18)) { expanded.toggle() }
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Image(systemName: "wrench.and.screwdriver")
                     Text(summary)
-                    Image(systemName: "chevron.down").rotationEffect(.degrees(expanded ? 180 : 0))
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 8)
+                    HermesWorkChevron(expanded: expanded)
                 }
-                .font(PocketType.small)
+                .font(PocketType.meta)
                 .foregroundStyle(.secondary)
-                .padding(.vertical, 2)
-                .contentShape(Rectangle())
+                .modifier(HermesWorkRowMetrics())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("hermes.work.summary")
-            if expanded {
-                HermesWorkLog(work: work, live: false)
-            }
+            .accessibilityHint(expanded ? "作業の記録を閉じます" : "作業の記録を開きます")
+        } log: {
+            HermesWorkLog(work: work, live: false)
         }
-        .padding(.leading, workIndent)
     }
 
     /// "ツール 23 件・3分12秒".
@@ -116,8 +152,8 @@ struct HermesWorkLog: View {
             if live { heartbeat }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        // Inside the disclosure's ground; the row above it supplies the edge.
+        .padding(12)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("hermes.work.log")
     }
@@ -217,7 +253,7 @@ struct HermesApprovalCard: View {
             .padding(.top, 2)
         }
         .padding(12)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.orange.opacity(0.45), lineWidth: 1))
         .padding(.leading, workIndent)
         .accessibilityElement(children: .contain)

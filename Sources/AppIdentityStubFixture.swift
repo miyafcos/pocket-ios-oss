@@ -11,9 +11,21 @@ internal enum AppIdentityStubFixture {
             guard let index = arguments.firstIndex(of: flag), arguments.indices.contains(index + 1) else { return false }
             return arguments[index + 1] == "YES"
         }
-        guard enabled("-PocketStub"), enabled("-PocketStubIdentity"), let url = request.url,
-              (request.httpMethod ?? "GET") == "GET" else { return nil }
+        guard enabled("-PocketStub"), enabled("-PocketStubIdentity"), let url = request.url else { return nil }
         let path = url.path
+        // The stub intercepts dry writes before the dry-run protocol. A switch
+        // should echo only after delivery, never on the fallback 404.
+        if request.httpMethod == "POST", path.hasSuffix("/api/talk/" + id("claude") + "/send") {
+            guard enabled("-PocketDryRunWrites"), request.value(forHTTPHeaderField: "X-Pocket-Native-Dry") == "YES",
+                  request.value(forHTTPHeaderField: "X-Pocket-Dry-Outcome") == "delivered",
+                  let body = request.httpBody, let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let text = fields["text"] as? String,
+                  ClaudeSeatSpec.models.contains(where: { ClaudeSeatSpec.modelCommand($0.alias) == text })
+                    || ClaudeSeatSpec.efforts.contains(where: { ClaudeSeatSpec.effortCommand($0) == text })
+            else { return nil }
+            return (200, #"{"result":"delivered","seat":"ready","dryRun":true}"#, 0.05)
+        }
+        guard (request.httpMethod ?? "GET") == "GET" else { return nil }
         var object: [String: Any]
         if path.hasSuffix("/api/overview") {
             let tabs: [[String: Any]] = kinds.map { kind in
@@ -39,7 +51,7 @@ internal enum AppIdentityStubFixture {
             if path.hasSuffix("/wait") {
                 object = ["events": [], "changed": false, "sessionStatus": status()]
             } else if path.hasSuffix("/ask") {
-                object = ["available": false, "ask": NSNull()]
+                object = ["available": kind == "claude", "ask": NSNull()]
             } else if path.hasSuffix("/talk/" + id(kind)) {
                 object = ["title": AppIdentity.name(AppIdentity.mark(kind)) + "の表示確認",
                     "agent": kind == "codex" ? "codex" : "claude", "appKind": kind,

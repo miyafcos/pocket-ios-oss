@@ -3,12 +3,20 @@ import WebKit
 
 // Terminal, file and mail readers retain WebKit, with no composer or message handler.
 @MainActor final class LegacyWebViewController: UIViewController, WKNavigationDelegate {
+    static let readFailure = "読み込めませんでした"
     let url: URL
+    private var guarded = false
+    private var lastRetry = 0
+    private var stopped = false
+    private let load: (WKWebView, URLRequest) -> Void
     let onLoad: (Bool, String?) -> Void
     // The bar above this reader, told how the page scrolls.
     let chrome: ReaderChrome?
     private(set) var webView: WKWebView!
-    init(url: URL, chrome: ReaderChrome? = nil, onLoad: @escaping (Bool, String?) -> Void) {
+    init(url: URL, chrome: ReaderChrome? = nil,
+         load: @escaping (WKWebView, URLRequest) -> Void = { view, request in view.load(request) },
+         onLoad: @escaping (Bool, String?) -> Void) {
+        self.load = load
         self.url = url; self.chrome = chrome; self.onLoad = onLoad
         super.init(nibName: nil, bundle: nil)
     }
@@ -41,18 +49,32 @@ import WebKit
         WKContentRuleListStore.default().compileContentRuleList(
             forIdentifier: "PocketWebReaderGuard", encodedContentRuleList: WebReaderPolicy.contentRules) { [weak self] list, error in
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, !self.stopped else { return }
                     guard let list, error == nil else { self.onLoad(false, "通信ガードを準備できませんでした。"); return }
-                    content.add(list); self.webView.load(PocketDevice.request(URLRequest(url: self.url)))
+                    content.add(list); self.guarded = true
+                    self.loadOriginal()
                 }
             }
     }
-    func shutdown() { webView?.stopLoading(); webView?.navigationDelegate = nil; chrome?.stop() }
+    private func loadOriginal() {
+        guard guarded, !stopped else { return }
+        load(webView, PocketDevice.request(URLRequest(url: url)))
+    }
+    func retry(_ attempt: Int) {
+        guard attempt > lastRetry, guarded, !stopped else { return }
+        lastRetry = attempt
+        loadOriginal()
+    }
+    func shutdown() { stopped = true; webView?.navigationDelegate = nil; webView?.stopLoading(); chrome?.stop() }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         decisionHandler((action.request.httpMethod ?? "GET").uppercased() == "GET" ? .allow : .cancel)
     }
+    private func failed(_ error: Error) {
+        guard !stopped, (error as? URLError)?.code != .cancelled else { return }
+        onLoad(false, Self.readFailure)
+    }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { onLoad(false, nil) }
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError failure: Error) { onLoad(false, failure.localizedDescription) }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError failure: Error) { onLoad(false, failure.localizedDescription) }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError failure: Error) { failed(failure) }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError failure: Error) { failed(failure) }
 }

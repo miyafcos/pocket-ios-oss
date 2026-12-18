@@ -32,17 +32,17 @@ struct DocImageView: UIViewRepresentable {
     }
 }
 struct DocQuickLookView: UIViewControllerRepresentable {
-    let url: URL
-    func makeCoordinator()->Coordinator { Coordinator(url) }
+    let preview:DocViewerPreview
+    func makeCoordinator()->Coordinator { Coordinator(preview) }
     func makeUIViewController(context:Context)->QLPreviewController {
         let view = QLPreviewController(); view.dataSource = context.coordinator; view.view.accessibilityIdentifier = "viewer.quicklook"; return view
     }
     func updateUIViewController(_ view:QLPreviewController,context:Context) {}
     final class Coordinator: NSObject, QLPreviewControllerDataSource {
-        let url:URL
-        init(_ url:URL) { self.url = url }
+        let preview:DocViewerPreview
+        init(_ preview:DocViewerPreview) { self.preview = preview }
         func numberOfPreviewItems(in controller:QLPreviewController)->Int { 1 }
-        func previewController(_ controller:QLPreviewController,previewItemAt index:Int)->any QLPreviewItem { url as NSURL }
+        func previewController(_ controller:QLPreviewController,previewItemAt index:Int)->any QLPreviewItem { preview.url as NSURL }
     }
 }
 struct DocSafariView: UIViewControllerRepresentable {

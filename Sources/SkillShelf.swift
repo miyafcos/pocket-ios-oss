@@ -216,7 +216,8 @@ struct SkillShelfIndex: Sendable {
             guard seen.insert(id).inserted else { return nil }
             return byID[id]
         }
-        let frequent = Array((pinned + matched.filter { $0.usageCount > 0 && !seen.contains($0.id) }).prefix(mode.limit))
+        let fill = max(0, mode.limit - pinned.count)
+        let frequent = pinned + Array(matched.lazy.filter { $0.usageCount > 0 && !seen.contains($0.id) }.prefix(fill))
         let grouped = Dictionary(grouping: matched, by: \.category)
         let sections = payload.categories.compactMap { category -> SkillShelfSection? in
             guard let skills = grouped[category.id], !skills.isEmpty else { return nil }

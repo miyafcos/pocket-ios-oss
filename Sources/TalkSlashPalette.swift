@@ -129,7 +129,9 @@ struct TalkSlashPalette: View {
                         }
                         Text(entry.line).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         if !entry.selectable { Text(TalkSelectCopy.pcOnly).font(.caption2).foregroundStyle(.secondary) }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(!entry.selectable).opacity(entry.selectable ? 1 : 0.45)
                     .accessibilityIdentifier("talk.slash.\(name).\(entry.id)")
                     .accessibilityLabel([entry.call, entry.skill ? entry.label : "", entry.line,

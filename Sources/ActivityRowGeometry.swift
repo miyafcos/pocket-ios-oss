@@ -14,7 +14,7 @@ private struct ActivityRowGeometry: ViewModifier {
     @State private var frames: [String: CGRect] = [:]
 
     private var value: String {
-        ["avatar", "name", "time"].compactMap { part -> String? in
+        frames.keys.sorted().compactMap { part -> String? in
             guard let frame = frames[part] else { return nil }
             return "\(part)=\(frame.minX),\(frame.minY),\(frame.width),\(frame.height)"
         }.joined(separator: " ")

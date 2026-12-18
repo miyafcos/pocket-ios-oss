@@ -42,7 +42,12 @@ struct SituationCache: Sendable {
     func save(activity data: Data) {
         Self.activityLock.withLock {
             guard let incoming = try? JSONDecoder().decode(ActivityPage.self, from: data) else { return }
-            if let next = incoming.generation, let previous = loadActivity()?.generation, next < previous { return }
+            if let previous = loadActivity() {
+                if let next = incoming.generation, let prior = previous.generation, next < prior { return }
+                // Compare under the same lock as the write, including on a cold launch.
+                if incoming.events.isEmpty,
+                   !ActivityFeed.merge([], previous.events, asOf: incoming.generation).isEmpty { return }
+            }
             write(data, "activity")
         }
     }

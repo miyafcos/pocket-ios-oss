@@ -110,7 +110,15 @@ final class PocketStore {
     var pairingOpen = false
     var navigationPath: [Destination] = []
     var pairingAttempt = UUID()
-    private var helloToken: UUID?
+    @ObservationIgnored private var helloWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var helloToken: UUID? {
+        didSet {
+            guard helloToken == nil else { return }
+            let waiters = helloWaiters
+            helloWaiters.removeAll()
+            for waiter in waiters.values { waiter.resume() }
+        }
+    }
     private let session: URLSession?
     private let testingReads: Bool
     private var networkEnabled: Bool { !Self.isTesting || testingReads }
@@ -125,11 +133,32 @@ final class PocketStore {
     private(set) var activityError: String?
     private(set) var activityLoadingMore = false
     private var activityBusy = false
-    private var activityEpoch = 0
-    private var pendingOlderActivity: [ActivityPage] = []
+    private var pendingOlderActivity: (last: ActivityEvent, page: ActivityPage)?
     private var roleOverrides: [String: SeatRole] = [:]
-    private var roleRequests: [String: UUID] = [:]
+    private struct RoleMove {
+        let token = UUID()
+        var writer: Task<Void, Never>?
+        var disagreed = false
+    }
+    private var roleRequests: [String: RoleMove] = [:]
+    private var pendingOverviewRoles: [String: UUID] = [:]
     private(set) var roleError: String?
+    private(set) var pendingSeatCloses: [String: PendingSeatClose] = [:]
+    private(set) var seatCloseConfirmation: SeatCloseConfirmation?
+    private(set) var seatCloseNotice: SeatCloseNotice?
+    @ObservationIgnored private var visibleSeatCloseSources = Set<SeatCloseSource>()
+    @ObservationIgnored private var visibleSeatCloseConfirmationSources = Set<SeatCloseSource>()
+    private let seatCloseNow: @MainActor () -> Date
+    private var pendingOverviewSeatCloses: [String: UUID] = [:]
+    private var overviewRefreshAfterClose = false
+    /// Names the phone has sent and the list does not show yet, by tab id. Held while the rename
+    /// request is open; once it has ended, the first list read that started afterwards wins
+    /// (the server resolves the PC's name in every row), or the list showing the same name releases it.
+    private(set) var nameOverrides: [String: String] = [:]
+    private var renameRequests: [String: UUID] = [:]
+    /// Tabs whose rename request has ended: the next list read that starts from here releases the held name.
+    private var renameSettledTabs = Set<String>()
+    private var pendingOverviewReleasedNames = Set<String>()
     private var linesBusy = false
     private var listInteracting = false
     private var interactionNow: Double?
@@ -172,8 +201,10 @@ final class PocketStore {
     /// keep none unless a test hands one in.
     init(defaults: UserDefaults = PairingDryRun.defaults(), session: URLSession? = nil,
          testingReads: Bool = false, cacheDirectory: URL?? = nil,
-         mirrorState: (@MainActor () -> ConnectionState)? = nil) {
+         mirrorState: (@MainActor () -> ConnectionState)? = nil,
+         seatCloseNow: @escaping @MainActor () -> Date = { Date() }) {
         self.defaults = defaults
+        self.seatCloseNow = seatCloseNow
         self.session = session; self.testingReads = testingReads
         self.mirrorState = mirrorState ?? { PocketStore.isTesting && !PocketStub.active ? .winOK : ConnectionMonitor.shared.state }
         self.cacheDirectory = cacheDirectory ?? (PocketStub.activityActive ? ActivityStubFixture.cacheDirectory : (Self.isTesting || TalkLaunch.dryRun || PocketStub.active ? nil : SituationCache.defaultDirectory))
@@ -249,7 +280,7 @@ final class PocketStore {
             guard case .talk(let id)? = Destination.tab(entry.tab), seen.insert(id).inserted else { return nil }
             let changed = Situation.situationTime(entry.tab)
             return TalkWarmCandidate(id: id, changedAt: changed,
-                                     mark: "\(changed.map { String(Int64($0)) } ?? "-")|\(entry.tab.status ?? "")")
+                                     mark: "\(changed.flatMap(OutputTime.integer).map { String($0) } ?? "-")|\(entry.tab.status ?? "")")
         }
     }
     var warmableSessionIDs: [String] { warmCandidates.map(\.id) }
@@ -274,8 +305,11 @@ final class PocketStore {
         lines = [:]; linesError = nil; linesBusy = false; pendingOverview = nil; pendingLines = nil
         linesGeneratedAt = nil; mirrorAttempted = false; mirrorBusy = false
         activity = ActivityFeed(); activitySupported = nil; activityError = nil; activityBusy = false
-        activityLoadingMore = false; activityEpoch &+= 1; pendingOlderActivity = []
-        roleOverrides = [:]; roleRequests = [:]; roleError = nil
+        activityLoadingMore = false; pendingOlderActivity = nil
+        roleOverrides = [:]; roleRequests = [:]; pendingOverviewRoles = [:]; roleError = nil
+        pendingSeatCloses = [:]; seatCloseConfirmation = nil; seatCloseNotice = nil
+        pendingOverviewSeatCloses = [:]; overviewRefreshAfterClose = false
+        nameOverrides = [:]; renameRequests = [:]; renameSettledTabs = []; pendingOverviewReleasedNames = []
         listInteracting = false; interactionNow = nil
         ConnectionMonitor.shared.mirrorAt = nil
         quota = nil; build = nil; health = nil; settingsErrors = [:]
@@ -288,10 +322,31 @@ final class PocketStore {
     }
 
     func refreshOverview() async {
-        guard networkEnabled, !base.isEmpty, !overviewBusy else { return }
+        await refreshOverview(afterSeatClose: false)
+    }
+
+    private func refreshOverview(afterSeatClose: Bool) async {
+        guard networkEnabled, !base.isEmpty else { return }
+        if overviewBusy {
+            if afterSeatClose { overviewRefreshAfterClose = true }
+            return
+        }
         overviewBusy = true
         let current = revision
-        defer { if current == revision { overviewBusy = false } }
+        // A read already in flight when the POST finishes cannot settle that close.
+        let closesAtRead = pendingSeatCloses.filter { $0.value.awaitingOverview }.mapValues(\.token)
+        // Likewise a list read that began while a rename was open cannot release the held name.
+        let namesSettledAtRead = renameSettledTabs
+        let rolesAtRead = roleRequests.compactMapValues { $0.writer == nil ? $0.token : nil }
+        defer {
+            if current == revision {
+                overviewBusy = false
+                if overviewRefreshAfterClose {
+                    overviewRefreshAfterClose = false
+                    Task { await self.refreshOverview() }
+                }
+            }
+        }
         let metricAttempt = PocketMetrics.situationRead("overview")
         PocketMetrics.readBegan("situation")
         defer { PocketMetrics.readEnded("situation") }
@@ -306,7 +361,13 @@ final class PocketStore {
                let generated = MirrorTime.date(value.generatedAt) {
                 serverClockOffset = generated.timeIntervalSince(receivedAt)
             }
-            if listInteracting { pendingOverview = value } else { applyOverview(value) }
+            LaunchTalks.shared.observeOverview(value, base: base)
+            if listInteracting {
+                pendingOverview = value
+                pendingOverviewSeatCloses = closesAtRead
+                pendingOverviewRoles = rolesAtRead
+                pendingOverviewReleasedNames.formUnion(namesSettledAtRead)
+            } else { applyOverview(value, reconcilingSeatCloses: closesAtRead, releasingNames: namesSettledAtRead, checkingRoles: rolesAtRead) }
             overviewError = nil; pollFailures = 0; overviewFromCache = false
             ConnectionMonitor.shared.mirrorAt = nil
             connection.receivedList()
@@ -333,7 +394,8 @@ final class PocketStore {
     }
 
     func conversationSnapshot(at date: Date = Date()) -> ConversationSnapshot {
-        ConversationSnapshot(overview, lines: lines, now: interactionNow ?? situationNow(date), roles: roleOverrides)
+        ConversationSnapshot(overview, lines: lines, now: interactionNow ?? situationNow(date), roles: roleOverrides,
+                             excludingTabIDs: Set(pendingSeatCloses.keys), names: nameOverrides)
     }
     func setActivityAtTop(_ value: Bool) {
         activity.atTop = value
@@ -351,7 +413,8 @@ final class PocketStore {
                 .getWithBody("activity?limit=20", as: ActivityPage.self)
             guard current == revision, !Task.isCancelled else { return }
             if let received = page.generation, let prior = activity.generation, received < prior { return }
-            activityEpoch &+= 1
+            // An undated empty network response cannot establish that cached rows expired.
+            if page.events.isEmpty, page.generation == nil, !activity.events.isEmpty || activity.pending != nil { return }
             activity.receive(page)
             activitySupported = true; activityError = nil
             let cache = situationCache
@@ -368,45 +431,160 @@ final class PocketStore {
     }
     func loadOlderActivity() async {
         guard networkEnabled, !base.isEmpty, activitySupported == true,
-              activity.hasMore, !activityLoadingMore, let before = activity.events.last?.at else { return }
+              activity.hasMore, !activityLoadingMore, pendingOlderActivity == nil, let last = activity.events.last else { return }
+        guard let before = OutputTime.integer(last.at) else {
+            activityError = "日時を確認できません。一覧を読み直してください"
+            return
+        }
         activityLoadingMore = true
-        let current = revision, epoch = activityEpoch
+        let current = revision
         defer { if current == revision { activityLoadingMore = false } }
         do {
             let page = try await APIClient(base: base, session: session)
-                .get("activity?limit=20&before=\(Int64(before))", as: ActivityPage.self)
-            guard current == revision, epoch == activityEpoch, !Task.isCancelled else { return }
-            if listInteracting { pendingOlderActivity.append(page) } else { activity.append(page) }
-            activityError = nil
+                .get("activity?limit=20&before=\(before)", as: ActivityPage.self)
+            guard current == revision, !Task.isCancelled else { return }
+            if listInteracting { pendingOlderActivity = (last, page) }
+            else { appendOlderActivity(page, after: last) }
         } catch {
             guard current == revision, !Task.isCancelled else { return }
             activityError = "さらに前の出来事を読み込めませんでした"
         }
     }
 
+    private func appendOlderActivity(_ page: ActivityPage, after last: ActivityEvent) {
+        // A refreshed head does not invalidate a request for the same tail.
+        guard activitySupported == true, activity.hasMore else { return }
+        guard let tail = activity.events.last, tail.id == last.id, tail.at == last.at else {
+            activityError = "一覧が変わりました。もう一度、さらに前の会話を読み込んでください"
+            return
+        }
+        activity.append(page)
+        activityError = nil
+    }
+
     /// The caller moves the row in this synchronous step, before starting a POST.
     @discardableResult func moveSeat(_ tab: SessionRow, to role: SeatRole) -> Task<Void, Never>? {
         guard let id = tab.tabId, !id.isEmpty, !base.isEmpty else { return nil }
-        let token = UUID(), current = revision, previous = roleOverrides[id]
-        roleRequests[id] = token
+        let previous = roleOverrides[id]
         roleOverrides[id] = role
         roleError = nil
+        if let writer = roleRequests[id]?.writer { return writer }
+        let current = revision
         let client = SeatRoleClient(base: base, session: session ?? TalkSession.shared)
-        return Task { [weak self] in
-            do {
-                try await client.set(tabID: id, role: role)
-                guard let self, self.revision == current, self.roleRequests[id] == token else { return }
-                self.roleRequests[id] = nil
-            } catch {
-                guard let self, self.revision == current, self.roleRequests[id] == token else { return }
-                self.roleRequests[id] = nil
-                self.roleOverrides[id] = previous
-                self.roleError = "席を移せませんでした。元に戻しました。"
+        let writer = Task { [weak self] in
+            var target = role, confirmed = previous
+            while self?.revision == current {
+                let success: Bool
+                do {
+                    try await client.set(tabID: id, role: target)
+                    confirmed = target
+                    success = true
+                } catch { success = false }
+                guard let self, self.revision == current else { return }
+                guard let desired = self.roleOverrides[id] else { self.roleRequests[id] = nil; return }
+                // Several taps during this write collapse to the latest displayed choice.
+                if desired != target { target = desired; continue }
+                if !success {
+                    self.roleOverrides[id] = confirmed
+                    self.roleError = "席を移せませんでした。元に戻しました。"
+                }
+                if confirmed == nil || (client.dryRun && !PocketStub.activityActive) { self.roleRequests[id] = nil }
+                else { self.roleRequests[id]?.writer = nil }
+                return
             }
         }
+        roleRequests[id] = RoleMove(writer: writer)
+        return writer
     }
     func clearRoleError() { roleError = nil }
 
+    #if DEBUG
+    func clearRoleOverrideForTesting(tabID: String) { roleOverrides[tabID] = nil }
+    #endif
+
+    @discardableResult
+    func requestSeatClose(_ seat: ConversationSeat, source: SeatCloseSource) -> Task<Void, Never>? {
+        guard let target = SeatCloseTarget(seat), !base.isEmpty, pendingSeatCloses[target.tabID] == nil else { return nil }
+        if let busy = SeatCloseBusyState.known(seat) {
+            seatCloseConfirmation = .init(target: target, busy: busy, source: source, base: base, revision: revision, createdAt: seatCloseNow())
+            return nil
+        }
+        return closeSeat(target, confirmBusy: false, source: source)
+    }
+
+    func cancelSeatCloseConfirmation(_ id: UUID) {
+        if seatCloseConfirmation?.id == id { seatCloseConfirmation = nil }
+    }
+
+    @discardableResult
+    func confirmSeatClose(_ confirmation: SeatCloseConfirmation) -> Task<Void, Never>? {
+        guard confirmation.base == base, confirmation.revision == revision else { return nil }
+        return closeSeat(confirmation.target, confirmBusy: true, source: confirmation.source)
+    }
+
+    /// Presenters report actual visibility, including the offset drawer. Expiry
+    /// happens on re-entry only; a confirmation already on screen never times out.
+    func setSeatCloseSource(_ source: SeatCloseSource, visible: Bool, confirmationVisible: Bool? = nil) {
+        let now = seatCloseNow()
+        if visible && (confirmationVisible ?? visible) {
+            let entered = visibleSeatCloseConfirmationSources.insert(source).inserted
+            if let prompt = seatCloseConfirmation, prompt.source == source,
+               entered, now.timeIntervalSince(prompt.createdAt) > 10 { seatCloseConfirmation = nil }
+        } else {
+            visibleSeatCloseConfirmationSources.remove(source)
+        }
+        if visible {
+            let entered = visibleSeatCloseSources.insert(source).inserted
+            if let notice = seatCloseNotice, notice.source == source,
+               entered, now.timeIntervalSince(notice.createdAt) > 5 { seatCloseNotice = nil }
+        } else {
+            let wasVisible = visibleSeatCloseSources.remove(source) != nil
+            if wasVisible, seatCloseNotice?.source == source { seatCloseNotice = nil }
+        }
+    }
+
+    func clearSeatCloseNotice(_ id: UUID) {
+        if seatCloseNotice?.id == id { seatCloseNotice = nil }
+    }
+
+    private func closeSeat(_ target: SeatCloseTarget, confirmBusy: Bool, source: SeatCloseSource) -> Task<Void, Never>? {
+        guard !base.isEmpty, pendingSeatCloses[target.tabID] == nil else { return nil }
+        let token = UUID(), current = revision
+        withAnimation(motion.rowAnimation) {
+            pendingSeatCloses[target.tabID] = PendingSeatClose(token: token)
+        }
+        seatCloseConfirmation = nil
+        seatCloseNotice = nil
+        let client = SeatCloseClient(base: base, session: session)
+        return Task { [weak self] in
+            guard self?.revision == current else { return }
+            let result: SeatCloseResult
+            do { result = try await client.close(target, confirmBusy: confirmBusy) }
+            catch { result = .unavailable }
+            guard let self, self.revision == current, self.pendingSeatCloses[target.tabID]?.token == token else { return }
+            withAnimation(self.motion.rowAnimation) {
+                if result.keepsHidden { self.pendingSeatCloses[target.tabID]?.awaitingOverview = true }
+                else { self.pendingSeatCloses[target.tabID] = nil }
+            }
+            if case .busy(let busy) = result {
+                if self.visibleSeatCloseConfirmationSources.contains(source) {
+                    self.seatCloseConfirmation = .init(target: target, busy: busy, source: source,
+                                                       base: self.base, revision: current, createdAt: self.seatCloseNow())
+                }
+            } else if let message = result.notice(name: target.name) {
+                var noticeSource = source
+                if let destination = source.talkDestination {
+                    if result.keepsHidden, self.navigationPath.last == destination {
+                        self.navigationPath.removeLast()
+                    }
+                    noticeSource = .destination(self.navigationPath.last)
+                }
+                // Hidden destinations apply the five-second expiry on re-entry.
+                self.seatCloseNotice = .init(message: message, source: noticeSource, createdAt: self.seatCloseNow())
+            }
+            await self.refreshOverview(afterSeatClose: true)
+        }
+    }
 
     func setListInteracting(_ value: Bool, at date: Date = Date()) {
         if value && !listInteracting { interactionNow = situationNow(date) }
@@ -414,13 +592,19 @@ final class PocketStore {
         listInteracting = value
         activity.interacting = value
         activity.release()
-        if !value {
-            for page in pendingOlderActivity { activity.append(page) }
-            pendingOlderActivity = []
+        if !value, let pending = pendingOlderActivity {
+            pendingOlderActivity = nil
+            appendOlderActivity(pending.page, after: pending.last)
         }
         if !value, let pending = pendingOverview {
             pendingOverview = nil
-            applyOverview(pending)
+            let closes = pendingOverviewSeatCloses
+            pendingOverviewSeatCloses = [:]
+            let released = pendingOverviewReleasedNames
+            pendingOverviewReleasedNames = []
+            let roles = pendingOverviewRoles
+            pendingOverviewRoles = [:]
+            applyOverview(pending, reconcilingSeatCloses: closes, releasingNames: released, checkingRoles: roles)
         }
         if !value, let pending = pendingLines {
             pendingLines = nil
@@ -438,15 +622,89 @@ final class PocketStore {
         }
     }
 
-    private static func confirmedRole(_ tab: SessionRow) -> SeatRole? {
-        tab.role == "background" ? .work : tab.role.flatMap(SeatRole.init(rawValue:))
+    /// Gives the seat a new name at once and asks the PC to do the same. A plain refusal puts back the
+    /// name it had and says so on the talk screen. When the answer is uncertain (no reply, 503, an
+    /// unreadable reply) no name is claimed: the held name is dropped and the list is read again.
+    /// One request per seat at a time; the write is never repeated.
+    @discardableResult
+    func renameSeat(sessionID: String, label raw: String, source: SeatCloseSource,
+                    talk: TalkStore? = nil) -> Task<Void, Never>? {
+        guard !base.isEmpty, case .valid(let label) = SeatRename.check(raw),
+              Destination.validID(sessionID) else { return nil }
+        let seat = conversationSnapshot().seats.first { Destination.tab($0.tab) == .talk(sessionID) }
+        // A seat the list does not know has no tab id: only the talk title can be held for it.
+        let tabID = seat?.tab.tabId
+        let key = tabID ?? "session:\(sessionID)"
+        guard renameRequests[key] == nil else {
+            seatCloseNotice = .init(message: Copy.renameBusy, source: source, createdAt: seatCloseNow())
+            return nil
+        }
+        let token = UUID(), current = revision
+        let previousName = tabID.flatMap { nameOverrides[$0] }, previousTitle = talk?.renamedTitle
+        renameRequests[key] = token
+        if let tabID { renameSettledTabs.remove(tabID) }
+        holdName(label, tabID: tabID)
+        talk?.setRenamedTitle(label)
+        seatCloseNotice = nil
+        let client = SeatRenameClient(base: base, session: session)
+        return Task { [weak self] in
+            var failure: SeatRenameFailure?
+            var confirmed = label
+            do { confirmed = try await client.rename(sessionID: sessionID, label: label).label }
+            catch { failure = error as? SeatRenameFailure ?? (error is URLError ? .unavailable : .other) }
+            guard let self, self.revision == current, self.renameRequests[key] == token else { return }
+            self.renameRequests[key] = nil
+            if let tabID { self.renameSettledTabs.insert(tabID) }
+            if let failure {
+                self.seatCloseNotice = .init(message: failure.notice, source: source, createdAt: self.seatCloseNow())
+                if failure.isDefiniteRefusal {
+                    self.holdName(previousName, tabID: tabID)
+                    talk?.setRenamedTitle(previousTitle)
+                    talk?.renameRequestFinished()
+                } else {
+                    // The PC may have taken the name. Claim neither name; the list, read next, says which.
+                    self.holdName(nil, tabID: tabID)
+                    talk?.setRenamedTitle(nil)
+                    await self.refreshOverview(afterSeatClose: true)
+                }
+                return
+            }
+            if confirmed != label {
+                self.holdName(confirmed, tabID: tabID)
+                talk?.setRenamedTitle(confirmed)
+            }
+            talk?.renameRequestFinished()
+            // The server drops its cached list on success, so this read brings the new name.
+            await self.refreshOverview(afterSeatClose: true)
+        }
     }
-    private func applyOverview(_ value: Overview) {
+
+    /// The name the list shows for a tab until the server's own list carries it. Without a tab id there is nothing to hold.
+    private func holdName(_ name: String?, tabID: String?) {
+        guard let tabID else { return }
+        withAnimation(motion.rowAnimation) { nameOverrides[tabID] = name }
+    }
+
+    private func applyOverview(_ value: Overview, reconcilingSeatCloses closes: [String: UUID] = [:],
+                               releasingNames released: Set<String> = [], checkingRoles roles: [String: UUID] = [:]) {
         let now = Date()
         let serverNow = situationNow(now)
         for tab in value.rows.flatMap({ $0.panes ?? [] }).flatMap({ $0.tabs ?? [] }) {
-            if let id = tab.tabId, roleRequests[id] == nil, let role = roleOverrides[id], Self.confirmedRole(tab) == role {
-                roleOverrides[id] = nil
+            guard let id = tab.tabId, let token = roles[id], roleRequests[id]?.token == token,
+                  let role = roleOverrides[id] else { continue }
+            // Only a direct list started after this write can settle it. Allow one stale list.
+            if ConversationSnapshot.role(tab) != role {
+                if roleRequests[id]?.disagreed == false { roleRequests[id]?.disagreed = true; continue }
+                roleError = "席の移動を確認できませんでした。PC の表示に合わせました。"
+            }
+            roleOverrides[id] = nil
+            roleRequests[id] = nil
+        }
+        for tab in value.rows.flatMap({ $0.panes ?? [] }).flatMap({ $0.tabs ?? [] }) {
+            if let id = tab.tabId, renameRequests[id] == nil, let name = nameOverrides[id],
+               released.contains(id) || SessionPreview.name(tab) == name {
+                nameOverrides[id] = nil
+                renameSettledTabs.remove(id)
             }
         }
         func waiting(_ snapshot: Overview?) -> Int {
@@ -455,6 +713,11 @@ final class PocketStore {
         }
         let increased = overview != nil && waiting(value) > waiting(overview)
         withAnimation(overview == nil ? nil : motion.rowAnimation) {
+            // Applying the new facts and releasing the exclusion is one change:
+            // an absent tab stays gone; a still-present tab returns in server order.
+            for (id, token) in closes where pendingSeatCloses[id]?.token == token {
+                pendingSeatCloses[id] = nil
+            }
             overview = value
             lastUpdated = now
         }
@@ -490,7 +753,8 @@ final class PocketStore {
     }
 
     func refreshMirror() async {
-        guard networkEnabled, !base.isEmpty, MirrorPolicy.shouldRead(mirrorState()), !mirrorBusy else { return }
+        guard networkEnabled, !base.isEmpty, !HarnessEndpoint.base(defaults: defaults).isEmpty,
+              MirrorPolicy.shouldRead(mirrorState()), !mirrorBusy else { return }
         mirrorBusy = true
         mirrorAttempted = true
         let current = revision
@@ -500,7 +764,11 @@ final class PocketStore {
             let result: MirrorResult<Overview> = try await client.read("overview")
             guard current == revision, MirrorPolicy.shouldRead(mirrorState()), !Task.isCancelled else { return }
             if overview == nil || MirrorPolicy.isNewer(result.value.generatedAt, than: overview?.generatedAt) {
-                if listInteracting { pendingOverview = result.value } else { applyOverview(result.value) }
+                if listInteracting {
+                    pendingOverview = result.value
+                    pendingOverviewSeatCloses = [:]
+                    pendingOverviewRoles = [:]
+                } else { applyOverview(result.value) }
                 overviewFromCache = false
                 overviewError = nil
                 ConnectionMonitor.shared.mirrorAt = result.mirror.date
@@ -566,7 +834,18 @@ final class PocketStore {
     /// attempt having gone well: the list can still fail behind a hello that
     /// came back.
     @discardableResult func retryConnection() async -> Bool {
-        guard helloToken == nil, !Task.isCancelled else { return false }
+        guard !Task.isCancelled else { return false }
+        if helloToken != nil {
+            // A path change also skips the poll delay. Suspend here until the owner
+            // finishes, leaving needsHello for exactly one new attempt on that path.
+            let id = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { helloWaiters[id] = $0 }
+            } onCancel: {
+                Task { @MainActor [weak self] in self?.helloWaiters.removeValue(forKey: id)?.resume() }
+            }
+            return false
+        }
         let current = revision
         let helloOK = await refreshHello()
         guard current == revision, !Task.isCancelled else { return helloOK }

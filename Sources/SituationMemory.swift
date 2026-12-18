@@ -37,6 +37,9 @@ import Observation
         // CC Pocket adds a day to the stored time so a room does not light up
         // again for the line the reader has just sent into it.
         let time = (Situation.situationTime(entry.tab) ?? Date().timeIntervalSince1970 * 1000) + 86_400_000
+        // Reopening the same version of a seat is already recorded. Avoid
+        // invalidating the list and rewriting its defaults during the push.
+        guard seen[entry.id] != time else { return }
         seen[entry.id] = time
         prune()
         defaults.set(seen, forKey: seenKey)

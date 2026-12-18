@@ -3,6 +3,7 @@ import SwiftUI
 struct AccountListView: View {
     let pocket: PocketStore
     @State private var selection: QuotaAccount?
+    @State private var selectedBase = ""
     @State private var reset = false
     @State private var confirming = false
     @State private var busy = false
@@ -30,12 +31,12 @@ struct AccountListView: View {
                 }
             }
         }
-        .confirmationDialog(reset ? AccountCopy.resetConfirm : "このアカウントに切り替えますか。",
+        .confirmationDialog(selection.map { AccountCopy.confirmation($0, reset: reset) } ?? "",
                             isPresented: $confirming, titleVisibility: .visible) {
             Button(reset ? "リセット券を使う" : "切り替える", role: reset ? .destructive : nil) {
                 guard let selection else { return }
-                let capturedReset = reset
-                Task { await act(selection, reset: capturedReset) }
+                let capturedReset = reset, base = selectedBase
+                Task { await act(selection, reset: capturedReset, base: base) }
             }
             Button("やめる", role: .cancel) { selection = nil }
         }
@@ -51,12 +52,16 @@ struct AccountListView: View {
                 HStack {
                     if account.current != true && quota.capabilities?.contains("account.switch.v1") == true {
                         Button("切り替える") { select(account, reset: false) }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(AccountCopy.target(account) + "、切り替える")
                             .accessibilityIdentifier("account.switch")
                     }
                     if (account.reset_tickets?.available ?? 0) > 0 && account.ok == true &&
                        account.email?.isEmpty == false &&
                        quota.capabilities?.contains("account.use_reset_ticket") == true {
                         Button("リセット券を使う") { select(account, reset: true) }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(AccountCopy.target(account) + "、リセット券を使う")
                             .accessibilityIdentifier("account.reset")
                     }
                 }.disabled(busy)
@@ -65,13 +70,13 @@ struct AccountListView: View {
     }
 
     private func select(_ account: QuotaAccount, reset: Bool) {
-        selection = account; self.reset = reset; confirming = true
+        guard !busy, !confirming else { return }
+        selection = account; selectedBase = pocket.base; self.reset = reset; confirming = true
     }
 
-    @MainActor private func act(_ account: QuotaAccount, reset: Bool) async {
-        guard !busy else { return }
+    @MainActor private func act(_ account: QuotaAccount, reset: Bool, base: String) async {
+        guard !busy, base == pocket.base else { return }
         busy = true; defer { busy = false }
-        let base = pocket.base
         do {
             let result = try await AccountClient(base: base).mutate(account, reset: reset)
             guard base == pocket.base else { return }

@@ -5,6 +5,13 @@ enum AccountCopy {
                          ("near_limit", "残量わずか"), ("limited", "制限中"),
                          ("unverified", "確認が必要")]
     static let resetConfirm = "このアカウントの週間枠にリセット券を1枚使います。取り消せません。"
+    @MainActor static func target(_ account: QuotaAccount) -> String {
+        let name = account.identity ?? account.email ?? account.profile_id ?? ""
+        return SettingsView.productName(account.productKey) + " ・ " + name
+    }
+    @MainActor static func confirmation(_ account: QuotaAccount, reset: Bool) -> String {
+        target(account) + "\n" + (reset ? resetConfirm : "このアカウントに切り替えますか。")
+    }
     static let unconfirmed = "結果を確認できませんでした。PC で確認してください。自動で再送しません。"
     static let unsupported = "接続先はこの操作に対応していません。PC で確認してください。"
     static let failed = "操作できませんでした。アカウントを取り直して確認してください。"

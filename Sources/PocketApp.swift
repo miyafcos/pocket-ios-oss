@@ -5,6 +5,7 @@ import UserNotifications
 
 @main
 struct PocketApp: App {
+    @UIApplicationDelegateAdaptor(DeskAppDelegate.self) private var appDelegate
     @State private var store = PocketStore()
     init() {
         _ = PocketNetwork.shared
@@ -25,10 +26,10 @@ enum TopBarTools {
     // phone); 31 pt is the screen that was reported.
     static let clockEdge: CGFloat = 31
     static let measuredWidth: CGFloat = 420
-    // The bar's own group at that width: 11 pt either side of a symbol and 8 pt
-    // between tools give its 218 pt and the same symbol centres to the pixel.
-    static let pad: CGFloat = 11
-    static let gap: CGFloat = 8
+    // Four fixed 44 pt touch targets share a 176 pt glass group. No extra side
+    // padding or gaps: the saved room belongs to the four trailing tools.
+    static let pad: CGFloat = 0
+    static let gap: CGFloat = 0
     static let height: CGFloat = 44
 
     /// How far in from where the bar put the group its glass starts, or nil to leave
@@ -53,8 +54,28 @@ enum TopBarTools {
             }
             .foregroundStyle(Color("Accent"))
             .padding(.horizontal, pad)
-            .frame(minWidth: height, minHeight: height)
+            .frame(width: height, height: height)
             .contentShape(Rectangle())
+    }
+}
+
+// Navigation changes should not invalidate the whole home and drawer view
+// just to update the edge-gesture mask and run path side effects.
+private struct RootEdgeDrag<Drag: Gesture>: ViewModifier {
+    let store: PocketStore
+    let drag: Drag
+
+    func body(content: Content) -> some View {
+        content.simultaneousGesture(drag, including: store.navigationPath.isEmpty ? .all : .subviews)
+    }
+}
+
+private struct RootNavigationChanges: ViewModifier {
+    let store: PocketStore
+    let changed: ([Destination], [Destination]) -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: store.navigationPath, changed)
     }
 }
 
@@ -77,11 +98,16 @@ struct PocketRoot: View {
     // settle starts from there rather than jumping when the drag state resets.
     @State private var drawerRelease: CGFloat?
     @State private var pendingLink: DeepLink?
+    @State private var notificationNavigation = PocketNotificationNavigation()
     // The launcher is a sheet rather than a pushed screen: it is a decision that
     // ends in a seat, not a place in the app, and the situation list stays
     // behind it the way the desktop launcher sits inside its workspace.
-    @State private var launcher: LaunchStore?
-    @State private var pendingLaunchedTabID: String?
+    @State private var launchPresentation = LaunchPresentation()
+    private var launcher: LaunchStore? {
+        get { launchPresentation.launcher }
+        nonmutating set { launchPresentation.launcher = newValue }
+    }
+    private var launchTalks: LaunchTalks { .shared }
     @State private var revealedTabID: String?
     // Set when the app goes to the background, so coming back can be measured.
     @State private var wentBackground = false
@@ -90,12 +116,19 @@ struct PocketRoot: View {
     @State private var toolOrigin: CGFloat?
     @State private var conversationQuery = ""
     @State private var conversationFolder = ConversationFolder.all
+    @State private var desk: DeskPresentation?
+    @State private var pendingDeskDestination: Destination?
 
     // Whether the pull now in progress began on the screen's edge and ran
     // sideways, decided once on its first movement, and how far it has come.
     private struct EdgePull: Equatable {
         var accepted: Bool?
         var shown: CGFloat = 0
+    }
+
+    // The isolated fixture measures the native bar at the 410 pt boundary.
+    private var stubToolbarWidth: CGFloat? {
+        DeskStubFixture.active && TalkLaunch.argument("-PocketStubToolbar410") == "YES" ? 410 : nil
     }
 
     private var pollKey: String { "\(scenePhase == .active):\(store.base)" }
@@ -106,21 +139,23 @@ struct PocketRoot: View {
         // bottom could only be opened from the toolbar, and read as a different
         // control altogether.
         GeometryReader { geometry in
-            let width = store.motion.values.drawerHeight.width(for: geometry.size.width)
+            let homeWidth = desk?.portraitWidth ?? stubToolbarWidth ?? geometry.size.width
+            let width = store.motion.values.drawerHeight.width(for: homeWidth)
             let progress = drawerProgress(width: width)
             ZStack(alignment: .leading) {
-                screens(toolInset: TopBarTools.inset(screenWidth: geometry.size.width, origin: toolOrigin),
-                        compactTools: geometry.size.width < 390)
+                screens(toolInset: TopBarTools.inset(screenWidth: homeWidth, origin: toolOrigin),
+                        compactTools: homeWidth <= 410 || textSize > .large, homeWidth: homeWidth)
+                    .frame(width: stubToolbarWidth)
                     .offset(x: width * Motion.drawerPush * progress)
                     // Also while a pull is under way: the row the finger came down
                     // on must not fire when it lifts, or the drawer would open over
                     // a screen the person never chose.
                     .disabled(drawerOpen || pull.accepted == true)
-                    .accessibilityHidden(drawerOpen)
+                    .accessibilityHidden(drawerOpen || desk != nil)
                     // The pull from the left edge opens the drawer on the 状況 screen
                     // only. Deeper in, that edge belongs to the stack's swipe back,
                     // and a strip laid over the screen would have taken it away.
-                    .simultaneousGesture(edgeDrag(width: width), including: store.navigationPath.isEmpty ? .all : .subviews)
+                    .modifier(RootEdgeDrag(store: store, drag: edgeDrag(width: width)))
                 // The scrim stays in place and fades with the drawer, so it never
                 // pops in or out; it only answers touches while the drawer is open.
                 Color.black.opacity(Motion.drawerScrim * progress)
@@ -142,30 +177,66 @@ struct PocketRoot: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
         .ignoresSafeArea(.keyboard)
+        .overlay {
+            if notificationNavigation.probing {
+                ProgressView("トークを開いています").padding().background(.regularMaterial, in: .rect(cornerRadius: 12))
+                    .allowsHitTesting(false)
+            }
+        }
+        .environment(\.openDesk, DeskOpenAction(open: { width in openDesk(width: width) }))
         // Nothing else can be reached until this phone knows a PC: the sheet is
         // the first screen on a fresh install, and cannot be swiped away then.
         // A measuring run is handed the stub's own machine (EvidenceMachineFixture)
         // so the sheet stays out of the screens it is timing.
         .fullScreenCover(isPresented: Binding(
-            get: { store.machines.machines.isEmpty || store.pairingOpen },
+            get: { desk == nil && (store.machines.machines.isEmpty || store.pairingOpen) },
             set: { store.pairingOpen = $0 })) {
                 PairingView(store: store).interactiveDismissDisabled(store.machines.machines.isEmpty)
         }
+        .fullScreenCover(item: $desk, onDismiss: {
+            if pendingLink != nil { pendingDeskDestination = nil; applyPendingLink() }
+            else if let destination = pendingDeskDestination {
+                pendingDeskDestination = nil
+                show(destination)
+            }
+        }) { presentation in
+            DeskContainer(presentation: presentation, dismiss: { dismissDesk(presentation) })
+                .background(Color.black).statusBarHidden(true).persistentSystemOverlays(.hidden)
+                .ignoresSafeArea(.container, edges: .bottom)
+                .interactiveDismissDisabled()
+        }
         // Changing which PC is read puts the app back on the 状況 screen, so the
         // drawer must not stay out over it.
-        .onChange(of: store.base) { _, _ in if drawerOpen { setDrawer(false) } }
+        .onChange(of: store.base) { _, _ in
+            navigationChanged()
+            if drawerOpen { setDrawer(false) }
+            closeDesk()
+        }
+        .onChange(of: pendingLink) { _, link in
+            guard link != nil else { return }
+            if desk != nil { closeDesk() }
+            else if !drawerOpen { applyPendingLink() }
+        }
         .transaction { transaction in
             if reduceMotion { transaction.animation = nil; transaction.disablesAnimations = true }
         }
-        .onChange(of: store.navigationPath) { old, new in
+        .onChange(of: homeTab) { _, _ in navigationChanged() }
+        .onChange(of: drawerOpen) { _, _ in navigationChanged() }
+        .onChange(of: launcher != nil) { _, _ in notificationNavigation.cancel(); PocketMetrics.cancelForeground() }
+        .onChange(of: store.pairingOpen) { _, _ in navigationChanged() }
+        .modifier(RootNavigationChanges(store: store) { old, new in
+            navigationChanged()
             if let id = Destination.newlyOpenedTalk(old: old, new: new) {
                 store.recent.recordOpen(sessionID: id)
             }
             // Going somewhere new, whether pushed or put in place from the drawer;
             // never on the way back.
             if let top = new.last, new.count >= old.count, top != old.last { store.motion.openRow() }
-        }
+        })
         .onChange(of: reduceMotion, initial: true) { _, value in store.motion.reduceMotion = value }
+        .onChange(of: pollKey, initial: true) { _, _ in
+            launchTalks.setForeground(base: scenePhase == .active ? store.base : nil, recent: store.recent)
+        }
         .task(id: pollKey) {
             if scenePhase == .active { await store.pollOverview() }
         }
@@ -177,14 +248,11 @@ struct PocketRoot: View {
             await ConnectionMonitor.shared.runWhileActive(winBase: store.base) { HarnessEndpoint.base() }
         }
         .task {
-            UNUserNotificationCenter.current().delegate = PocketAlertDelegate.shared
-            PocketAlertDelegate.shared.onOpen = { talk in
-                guard Destination.validID(talk) else { return }
-                pendingLink = .talk(talk)
-            }
-            // Asking on first launch would be a prompt nobody asked for; the
-            // setting is where it is turned on, and that is where iOS is asked.
-            if PocketAlerts.shared.enabled { await PocketAlerts.shared.ask() }
+            PocketAlertDelegate.shared.onOpen = { talk in openNotification(talk) }
+        }
+        .task(id: pollKey) {
+            guard scenePhase == .active, !PocketStore.isTesting else { return }
+            await PushRegistration.shared.activate(base: store.base)
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             let watch = MainStallWatch.selected(stubActive: PocketStub.active, activityActive: PocketStub.activityActive)
@@ -196,14 +264,16 @@ struct PocketRoot: View {
                 if PocketMetrics.launched() { wentBackground = false }
                 PocketAlerts.shared.clearDelivered()
             }
-            if phase == .background { wentBackground = true }
+            if phase == .background { wentBackground = true; PocketMetrics.cancelForeground() }
             if phase == .active, wentBackground {
                 wentBackground = false
                 let screen: String
                 switch store.navigationPath.last {
-                case nil: screen = "situation" // Both root tabs refresh through the existing list metric.
+                case _ where desk != nil || drawerOpen || launcher != nil || store.pairingOpen || store.machines.machines.isEmpty:
+                    screen = "other"
+                case nil: screen = homeTab == .activity ? "situation" : "other"
                 case .search?: screen = "situation"
-                case .talk?: screen = "talk"
+                case .talk?, .launchTalk?: screen = "talk"
                 default: screen = "other"
                 }
                 PocketMetrics.cameToForeground(screen: screen)
@@ -237,24 +307,40 @@ struct PocketRoot: View {
         }
     }
 
-    private func screens(toolInset: CGFloat?, compactTools: Bool) -> some View {
-        NavigationStack(path: $store.navigationPath) {
+    private func screens(toolInset: CGFloat?, compactTools: Bool, homeWidth: CGFloat) -> some View {
+        NavigationStack(path: Binding(get: { store.navigationPath }, set: {
+            notificationNavigation.cancel(); launchPresentation.movedAway()
+            store.navigationPath = $0
+        })) {
             PocketHome(store: store, selected: $homeTab,
-                       covered: launcher != nil || drawerOpen || store.pairingOpen || store.machines.machines.isEmpty) {
+                       covered: desk != nil || launcher != nil || drawerOpen || store.pairingOpen || store.machines.machines.isEmpty) {
+                notificationNavigation.cancel(); launchPresentation.movedAway()
                 store.navigationPath.append($0)
             }
+                .overlay(alignment: .trailing) {
+                    #if DEBUG
+                    // This in-process fixture keeps the launch fallback's
+                    // search state when the UI runner leaves and reopens it.
+                    if TalkLaunch.argument("-PocketUITestSeatSearch") == "YES" {
+                        Button { show(.search) } label: {
+                            Color.clear.frame(width: 24, height: 24).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Seat list test fixture")
+                        .accessibilityIdentifier("evidence.seatSearch")
+                        .padding(.trailing, 4)
+                    }
+                    #endif
+                }
                 .navigationTitle(homeTab.title)
                 .navigationBarTitleDisplayMode(.large)
                 .toolbar {
                     ToolbarItem(placement: .principal) {
-                        if compactTools {
-                            // UIKit also exposes the principal hosting view as
-                            // a title; exclude that native placeholder as well.
-                            CompactTitlePlaceholder().frame(width: 1, height: 1)
-                                .allowsHitTesting(false).accessibilityHidden(true)
-                        } else {
-                            Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
-                        }
+                        // The toolbar contains eight tools now. Exclude the native
+                        // title placeholder at every width; even its one-point view
+                        // otherwise reserves room and collapses the Air's right group.
+                        CompactTitlePlaceholder().frame(width: 1, height: 1)
+                            .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
                 .toolbar {
@@ -345,10 +431,13 @@ struct PocketRoot: View {
                         }
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        // Three compact slots leave the measured Air leading group intact.
+                        // The Air's measured leading group keeps its 31 pt edge.
                         HStack(spacing: 0) {
-                            NavigationLink(value: Destination.search) { Label("席と会話を探す", systemImage: "magnifyingglass") }
-                                .accessibilityIdentifier("open.search")
+                            Button { openDesk(width: homeWidth) } label: { Label("PC の画面", systemImage: "display") }
+                                .accessibilityIdentifier("open.desk")
+                            NavigationLink(value: Destination.research) { Label(Copy.research, systemImage: "magnifyingglass") }
+                                .accessibilityLabel(Copy.research)
+                                .accessibilityIdentifier("open.research")
                             Button { launcher = LaunchStore(base: store.base, recent: store.recent) } label: {
                                 Label("新しいタブ", systemImage: "plus")
                             }.accessibilityIdentifier("open.launcher")
@@ -356,7 +445,8 @@ struct PocketRoot: View {
                                 .accessibilityIdentifier("open.settings")
                         }
                         .labelStyle(.iconOnly)
-                        .buttonStyle(HomeTrailingToolStyle())
+                        .buttonStyle(HomeTrailingToolStyle(width: abs(homeWidth - 420) < 1 ? 40 : (compactTools ? 33 : 34)))
+                        .dynamicTypeSize(.large)
                         .fixedSize()
                         .glassEffect(.regular.interactive(), in: .capsule)
                     }.sharedBackgroundVisibility(.hidden)
@@ -366,19 +456,33 @@ struct PocketRoot: View {
                     if value == nil { dismissLauncher() }
                     else { launcher = value }
                 }), onDismiss: {
-                    guard let tabID = pendingLaunchedTabID else { return }
-                    pendingLaunchedTabID = nil
+                    guard let tabID = launchPresentation.finishDismissal(base: store.base) else { return }
                     showLaunchedSeat(tabID)
                 }) { launchStore in
                     LaunchView(
                         store: launchStore,
                         workspaces: store.overview?.rows ?? [],
                         openTalk: { sessionID in
+                            guard launcher === launchStore, launchStore.base == store.base else { return }
                             launcher = nil
                             show(.talk(sessionID))
                         },
-                        showInList: { tabID in revealLaunchedTab(tabID) },
-                        close: { dismissLauncher() }
+                        openLaunch: { request, agent in
+                            if let room = launchTalks.start(base: launchStore.base, request: request, agent: agent,
+                                                           recent: store.recent) {
+                                openLaunchTalk(room)
+                            } else {
+                                launchStore.showQueueFull()
+                            }
+                        },
+                        recovering: launchTalks.recovering(base: launchStore.base),
+                        recoveryNotice: launchTalks.storageNotice,
+                        reopen: { room in openLaunchTalk(room) },
+                        discard: discardLaunchTalk,
+                        showInList: { tabID in
+                            launchPresentation.reveal(tabID, from: launchStore, base: store.base, show: showLaunchedSeat)
+                        },
+                        close: { if launcher === launchStore { dismissLauncher() } }
                     )
                     .task {
                         await launchStore.load(
@@ -393,9 +497,28 @@ struct PocketRoot: View {
                         ConversationsView(store: store, revealedTabID: $revealedTabID,
                                           navigate: { store.navigationPath.append($0) },
                                           query: $conversationQuery, folder: $conversationFolder)
+                    case .research:
+                        let base = store.base
+                        SeatResearchView(base: base) { destination in
+                            guard store.base == base, store.navigationPath.last == .research else { return false }
+                            show(destination)
+                            return true
+                        }.id(base)
                     case .background: BackgroundSeatsView(store: store) { store.navigationPath.append($0) }
                     case .settings: SettingsView(store: store)
-                    case .talk(let id): TalkScreen(sessionID: id, base: store.base, motion: store.motion, pocket: store).id(id + store.base)
+                    case .talk(let id):
+                        TalkScreen(sessionID: id, base: store.base, motion: store.motion, pocket: store,
+                                   launch: launchTalks.room(sessionID: id, base: store.base))
+                            .id(id + store.base)
+                    case .launchTalk(let id):
+                        if let room = launchTalks.rooms.first(where: { $0.id == id && $0.base == store.base }) {
+                            TalkScreen(sessionID: "", base: room.base, motion: store.motion, pocket: store,
+                                       launch: room, closeSource: .launchTalk(id))
+                                .id(id)
+                        } else {
+                            ContentUnavailableView("トークを開けません", systemImage: "bubble.left",
+                                                   description: Text("会話の一覧から開き直してください。"))
+                        }
                     case .files:
                         FileExplorerScreen(machines: store.machines) { base, step in
                             store.navigationPath.append(.fileFolder(base: base, step: step))
@@ -408,14 +531,26 @@ struct PocketRoot: View {
                     case .agentDesign: AgentDesignScreen(base: store.base).id(store.base)
                     case .hub: HubListView()
                     case .hubDoc(let id): HubDocView(id: id)
-                    // The harness is reached on the Mac mini (HarnessEndpoint), so it
-                    // keeps working while Windows is off.
                     case .hermes:
-                        HermesHomeScreen(base: HarnessEndpoint.base()) { store.navigationPath.append(.hermesRoom($0)) }
-                            .harnessConnectionBand()
+                        if HarnessEndpoint.base().isEmpty {
+                            List {
+                                Text(HarnessEndpoint.missingMessage)
+                                NavigationLink("設定を開く", value: Destination.settings)
+                            }.navigationTitle("ハーネス")
+                        } else {
+                            HermesHomeScreen(base: HarnessEndpoint.base()) { store.navigationPath.append(.hermesRoom($0)) }
+                                .harnessConnectionBand()
+                        }
                     case .hermesRoom(let room):
-                        HermesTalkScreen(room: room, base: HarnessEndpoint.base())
-                            .harnessConnectionBand()
+                        if HarnessEndpoint.base().isEmpty {
+                            List {
+                                Text(HarnessEndpoint.missingMessage)
+                                NavigationLink("設定を開く", value: Destination.settings)
+                            }.navigationTitle("ハーネス")
+                        } else {
+                            HermesTalkScreen(room: room, base: HarnessEndpoint.base())
+                                .harnessConnectionBand()
+                        }
                     default:
                         if let client = try? APIClient(base: store.base), let url = client.webURL(destination) {
                             WebScreen(url: url, title: destination.title)
@@ -428,24 +563,55 @@ struct PocketRoot: View {
         .tint(Color("Accent")) // One accent for links, buttons and the drawer close control.
     }
 
-    private func dismissLauncher() {
-        if let route = launcher?.dismiss(), case .list(let tabID) = route {
-            pendingLaunchedTabID = tabID
-            store.navigationPath = []
-        }
-        launcher = nil
+    private func navigationChanged() {
+        notificationNavigation.cancel()
+        launchPresentation.movedAway()
+        PocketMetrics.cancelForeground()
     }
 
-    private func revealLaunchedTab(_ tabID: String) {
-        store.navigationPath = []
-        if launcher != nil {
-            pendingLaunchedTabID = tabID
+    private func openDesk(width: CGFloat) {
+        guard desk == nil, launcher == nil, !store.pairingOpen, !store.machines.machines.isEmpty else { return }
+        navigationChanged()
+        var transaction = Transaction(); transaction.disablesAnimations = true
+        withTransaction(transaction) { desk = DeskPresentation(base: store.base, portraitWidth: width) }
+    }
+    private func closeDesk() {
+        guard let desk else { return }
+        desk.close { dismissDesk(desk) }
+    }
+    private func dismissDesk(_ presentation: DeskPresentation) {
+        pendingDeskDestination = Self.finishDeskDismissal(presentation, pendingLink: &pendingLink)
+        var transaction = Transaction(); transaction.disablesAnimations = true
+        withTransaction(transaction) { desk = nil }
+    }
+
+    static func finishDeskDismissal(_ presentation: DeskPresentation, pendingLink: inout DeepLink?) -> Destination? {
+        guard presentation.portraitRestored else { pendingLink = nil; return nil }
+        return presentation.destination
+    }
+
+    private func openLaunchTalk(_ room: LaunchTalk) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
             launcher = nil
-        } else {
-            // The launch POST can finish after dismissal. There is no future
-            // onDismiss in that case, so reveal its row immediately.
-            showLaunchedSeat(tabID)
+            show(.launchTalk(room.id))
         }
+    }
+
+    private func discardLaunchTalk(_ room: LaunchTalk) -> Bool {
+        guard launchTalks.discard(room) else { return false }
+        if let id = room.sessionID, room.base == store.base {
+            store.navigationPath = store.navigationPath.map { $0 == .launchTalk(room.id) ? .talk(id) : $0 }
+        }
+        return true
+    }
+
+    private func dismissLauncher() {
+        if let source = launcher, case .list(let tabID)? = source.dismiss() {
+            launchPresentation.reveal(tabID, from: source, base: store.base, show: showLaunchedSeat)
+        }
+        launcher = nil
     }
 
     private func showLaunchedSeat(_ tabID: String) {
@@ -529,9 +695,25 @@ struct PocketRoot: View {
         setDrawer(false)
     }
 
+    private func openNotification(_ talk: String?) {
+        launchPresentation.movedAway()
+        let base = store.base, path = store.navigationPath, tab = homeTab
+        notificationNavigation.open(talk: talk, read: { id in
+            let _: TalkResponse = try await TalkReadClient(base: base).get("talk/\(id)", query: [.init(name: "limit", value: "1")], timeout: 1.5)
+        }, navigate: { link in
+            // Also catch a path change before SwiftUI delivers its onChange callback.
+            guard store.base == base, store.navigationPath == path, homeTab == tab else { return }
+            if link == .home { homeTab = .activity }
+            pendingLink = link
+            if drawerOpen { setDrawer(false) }
+        })
+    }
+
     private func handle(_ url: URL) {
+        notificationNavigation.cancel(); launchPresentation.movedAway()
         if TalkEvidence.accept(url) { return }
         guard let link = DeepLink.any(url, base: store.base, machines: store.machines.machines) else { return }
+        if desk != nil { pendingLink = link; closeDesk(); return }
         if drawerOpen {
             pendingLink = link
             setDrawer(false)
@@ -545,6 +727,7 @@ struct PocketRoot: View {
     }
 
     private func apply(_ link: DeepLink) {
+        if desk != nil { pendingLink = link; closeDesk(); return }
         store.navigationPath = []
         switch link {
         case .pair(let base, let name):
@@ -603,10 +786,11 @@ private struct CompactLeadingToolStyle: ButtonStyle {
 }
 
 private struct HomeTrailingToolStyle: ButtonStyle {
+    var width: CGFloat = 36
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.font(.system(size: 17))
             .foregroundStyle(Color("Accent"))
-            .frame(width: 36, height: TopBarTools.height)
+            .frame(width: width, height: TopBarTools.height)
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.6 : 1)
     }

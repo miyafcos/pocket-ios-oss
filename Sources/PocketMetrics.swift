@@ -59,7 +59,7 @@ enum PocketMetrics {
         "talk_open", "talk_paint", "talk_answer", "talk_idle", "send_bubble", "send_response", "send_unlock",
         "recv", "foreground_fresh", "situation_paint", "activity_paint", "http",
         "talk_fail", "talk_answer_fail", "talk_wait", "situation_fail", "situation_wait", "foreground_stale", "reconnect", "mirror_read",
-        "diag_crash", "diag_hang", "diag_other", "main_stall"]
+        "diag_crash", "diag_hang", "diag_other", "main_stall", "launch_talk_left"]
 
     static func session(_ id: String?) -> String? { id.map { String($0.prefix(16)) } }
 
@@ -181,11 +181,17 @@ enum PocketMetrics {
         return extra
     }
 
+    @MainActor static func cancelForeground() {
+        foreground = nil
+        foregroundTask?.cancel(); foregroundTask = nil
+    }
+
     @MainActor static func cameToForeground(screen: String, at: Instant = now, timeScale: Double = 1) {
-        foregroundTask?.cancel()
+        cancelForeground()
+        beginSituation(at: at, cold: false, timeScale: timeScale)
+        guard screen == "situation" || screen == "talk" else { return }
         let opening = Foreground(at: at, screen: screen)
         foreground = opening
-        beginSituation(at: at, cold: false, timeScale: timeScale)
         foregroundTask = Task {
             do { try await Task.sleep(for: .seconds(max(0, 10 * timeScale - ms(since: at) / 1000))) }
             catch { return }
@@ -200,8 +206,7 @@ enum PocketMetrics {
     }
     @MainActor static func freshened(_ screen: String, session: String? = nil) {
         guard let pending = foreground, pending.screen == screen else { return }
-        foreground = nil
-        foregroundTask?.cancel()
+        cancelForeground()
         record("foreground_fresh", ms: ms(since: pending.at), session: session,
                extra: ["screen": .text(screen), "attempt": .text(pending.attempt)])
     }
@@ -296,7 +301,7 @@ enum PocketMetrics {
 
     static let sendKey = "pocket.metrics.send"
     static var sendEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: sendKey) as? Bool ?? true }
+        get { UserDefaults.standard.object(forKey: sendKey) as? Bool ?? false }
         set { UserDefaults.standard.set(newValue, forKey: sendKey) }
     }
     static let uploader = PocketMetricsUploader()
@@ -508,9 +513,11 @@ actor PocketCSRF {
     private struct Token: Decodable, Sendable { var csrfToken: String }
     private var cached: [String: String] = [:]
     private(set) var fetches = 0
-    func token(base: String, session: URLSession) async throws -> String {
+    func token(base: String, session: URLSession, deadline: TalkReadDeadline? = nil) async throws -> String {
+        if let deadline, !deadline.live { throw URLError(.timedOut) }
         if let token = cached[base] { return token }
-        let fetched: Token = try await TalkReadClient(base: base, session: session).get("session")
+        let fetched: Token = try await TalkReadClient(base: base, session: session).get("session", timeout: deadline?.timeout() ?? 30)
+        if let deadline, !deadline.live { throw URLError(.timedOut) }
         fetches += 1
         cached[base] = fetched.csrfToken
         return fetched.csrfToken

@@ -12,18 +12,33 @@ struct LaunchView: View {
     let workspaces: [Workspace]
     /// Called with the validated talk ID chosen by the store. Never a tab ID.
     let openTalk: (String) -> Void
+    let openLaunch: (LaunchRequest, LaunchAgent) -> Void
+    let recovering: [LaunchTalk]
+    let recoveryNotice: String?
+    let reopen: (LaunchTalk) -> Void
+    let discard: (LaunchTalk) -> Bool
     let showInList: (String) -> Void
     let close: () -> Void
 
     @State private var search = ""
+    private struct DiscardPrompt {
+        let room: LaunchTalk
+        var summary: LaunchTalk.DiscardSummary?
+    }
+
+    @State private var discarding: DiscardPrompt?
+    @State private var checkingDiscard: LaunchTalk?
+    @State private var discardFailed = false
     @FocusState private var searchFocused: Bool
 
     private var agents: [LaunchAgent] {
         let needle = search.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !needle.isEmpty else { return store.agents }
-        return store.agents.filter {
+        // A search for the selected folder can also match a different agent.
+        guard !needle.isEmpty, !store.request.cwd.lowercased().contains(needle) else { return store.agents }
+        let matched = store.agents.filter {
             $0.label.lowercased().contains(needle) || $0.target.lowercased().contains(needle)
         }
+        return matched.isEmpty ? store.agents : matched
     }
 
     private var folders: [String] {
@@ -44,12 +59,24 @@ struct LaunchView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("閉じる") { close() }.accessibilityIdentifier("launch.close")
+                        .disabled(checkingDiscard != nil)
                 }
             }
         }
         .tint(Color("Accent"))
+        .interactiveDismissDisabled(checkingDiscard != nil)
+        .alert(discarding?.summary == nil ? "トークを片付けますか？" : "この iPhone の記録を片付けますか？",
+               isPresented: Binding(get: { discarding != nil }, set: { if !$0 { discarding = nil } }),
+               presenting: discarding) { prompt in
+            Button("片付ける", role: .destructive) { confirmDiscard(prompt) }
+            Button("戻る", role: .cancel) { prompt.room.abortDiscard() }
+        } message: { prompt in
+            Text(prompt.summary?.confirmation ?? discardMessage(prompt.room))
+        }
         .onChange(of: store.route) { _, _ in followRoute() }
         .onDisappear {
+            checkingDiscard?.abortDiscard()
+            discarding?.room.abortDiscard()
             if let route = store.dismiss() { follow(route) }
         }
     }
@@ -73,6 +100,32 @@ struct LaunchView: View {
         }
     }
 
+    private func discardMessage(_ room: LaunchTalk) -> String {
+        let message = room.unsentCount > 0
+            ? "送っていない文 \(room.unsentCount) 件も消えます。"
+            : "この iPhone に保存したトークの記録を片付けます。"
+        if room.hasServerReservations {
+            return message + "\nPC への送信を止めます。"
+        }
+        return message
+    }
+
+    private func confirmDiscard(_ prompt: DiscardPrompt) {
+        let room = prompt.room
+        if prompt.summary != nil {
+            discardFailed = !discard(room)
+            return
+        }
+        checkingDiscard = room
+        Task {
+            let summary = await room.prepareDiscard()
+            checkingDiscard = nil
+            guard let summary else { return }
+            if summary.needsConfirmation { discarding = DiscardPrompt(room: room, summary: summary) }
+            else { discardFailed = !discard(room) }
+        }
+    }
+
     // MARK: - The form
 
     @ViewBuilder private var form: some View {
@@ -89,6 +142,37 @@ struct LaunchView: View {
                     .focused($searchFocused)
                     .accessibilityIdentifier("launch.search")
             }
+            if let recoveryNotice {
+                Text(recoveryNotice).font(.footnote).foregroundStyle(.secondary)
+            }
+            if !recovering.isEmpty {
+                Section("起動中・未送信のトーク") {
+                    if discardFailed {
+                        Text("トークを片付けられませんでした。").font(.footnote)
+                    }
+                    if checkingDiscard != nil {
+                        ProgressView("PC への送信を止めています。").font(.footnote)
+                    }
+                    ForEach(recovering) { room in
+                        HStack {
+                            Button { reopen(room) } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Label(room.title, systemImage: "bubble.left")
+                                    Text("\(room.record.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(room.recoveryStatus)")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("launch.recover.\(room.id)")
+                            Button("片付ける") { discarding = DiscardPrompt(room: room) }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("\(room.title) のトークを片付ける")
+                                .accessibilityIdentifier("launch.discard.\(room.id)")
+                        }
+                    }
+                }
+            }
             agentSection
             workspaceSection
             folderSection
@@ -99,7 +183,7 @@ struct LaunchView: View {
         }
         .listStyle(.insetGrouped)
         .accessibilityIdentifier("launch.form")
-        .disabled(store.busy)
+        .disabled(store.busy || checkingDiscard != nil)
     }
 
     private var agentSection: some View {
@@ -162,7 +246,8 @@ struct LaunchView: View {
                 title: "モデル",
                 value: $store.request.model,
                 choices: (store.agent?.models ?? []).map { ($0.value, $0.label) },
-                identifier: "launch.model"
+                identifier: "launch.model",
+                showsChoiceLabel: store.request.target == "agy"
             )
             LaunchSpecField(
                 title: "思考量",
@@ -185,6 +270,9 @@ struct LaunchView: View {
                 .accessibilityIdentifier("launch.label")
         } footer: {
             Text("PC のタブに出る名前です。省略すると自動で付きます。")
+            if let hint = store.request.labelHint {
+                Text(hint).foregroundStyle(store.request.labelError == nil ? Color.secondary : Color.red)
+            }
         }
     }
 
@@ -217,11 +305,29 @@ struct LaunchView: View {
     }
 
     private var startSection: some View {
-        Section {
+        let hidden = !search.isEmpty && (!agents.contains { $0.target == store.request.target } || !folders.contains(store.request.cwd))
+        let workspace = workspaces.first { $0.id == store.request.workspaceID }
+        return Section {
+            if !search.isEmpty {
+                Text([store.agent?.label ?? store.request.target, workspace?.name ?? store.request.workspaceID, store.request.cwd]
+                    .filter { !$0.isEmpty }.joined(separator: " ・ "))
+                    .font(.footnote).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("launch.selection")
+                if hidden {
+                    Text("選んだ項目が絞り込みで隠れています").font(.footnote).foregroundStyle(.secondary)
+                    Button("絞り込みを解除") { search = ""; searchFocused = false }
+                        .accessibilityIdentifier("launch.clearFilter")
+                }
+            }
             if let failure = store.failure {
                 Text(failure).font(.footnote).foregroundStyle(.secondary)
             }
             Button {
+                LaunchPaintProbe.tapped()
+                if let agent = store.optimisticAgent {
+                    if store.prepareOptimisticLaunch(agent) { openLaunch(store.request, agent) }
+                    return
+                }
                 Task {
                     await store.start()
                     // A POST is allowed to finish after the sheet was closed.
@@ -238,8 +344,7 @@ struct LaunchView: View {
                     Spacer()
                 }
             }
-            .disabled(store.busy || store.request.target.isEmpty
-                      || store.request.workspaceID.isEmpty || store.request.cwd.isEmpty)
+            .disabled(store.request.labelError != nil || !store.canStart(visibleAgents: agents, visibleFolders: folders))
             .accessibilityIdentifier("launch.start")
             if case .waiting = store.phase {
                 Text("PC にタブを開きました。準備ができたらトークを開きます。")
@@ -264,8 +369,12 @@ private struct LaunchChips: View {
                 Button {
                     pick(value)
                 } label: {
-                    Text(label)
-                        .font(.footnote)
+                    HStack(spacing: 5) {
+                        if AppIdentity.mark(value) == "AG" {
+                            AppIdentityMark(mark: "AG", size: 17)
+                        }
+                        Text(label).font(.footnote)
+                    }
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(
                             Capsule().fill(selected == value
@@ -290,6 +399,12 @@ private struct LaunchSpecField: View {
     @Binding var value: String
     let choices: [(String, String)]
     let identifier: String
+    var showsChoiceLabel = false
+
+    private var selectedLabel: String {
+        if value.isEmpty { return "既定のまま" }
+        return showsChoiceLabel ? choices.first { $0.0 == value }?.1 ?? value : value
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -303,7 +418,7 @@ private struct LaunchSpecField: View {
                             Button(label) { value = choice }
                         }
                     } label: {
-                        Text(value.isEmpty ? "既定のまま" : value)
+                        Text(selectedLabel)
                             .font(.footnote)
                     }
                     .accessibilityIdentifier("\(identifier).menu")

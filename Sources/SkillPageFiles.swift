@@ -149,20 +149,33 @@ struct SkillShareSelection: Equatable, Sendable {
         }
         return result
     }
+    private func uncertain(_ group:SkillShareGroup)->Bool {
+        guard on.contains(group.reason), !off.isEmpty else { return false }
+        if group.more > 0 { return true }
+        let covered = group.paths.map { path in off.contains { path == $0 || path.hasPrefix($0 + "/") } }
+        return covered.contains(true) && covered.contains(false)
+    }
     func hasUnresolvedOverlap(_ plan:SkillSharePlan) -> Bool {
-        guard !off.isEmpty else { return false }
-        return plan.exclude.contains { group in
-            guard on.contains(group.reason) else { return false }
-            if group.more > 0 { return true }
-            let covered = group.paths.map { path in off.contains { path == $0 || path.hasPrefix($0 + "/") } }
-            return covered.contains(true) && covered.contains(false)
-        }
+        plan.exclude.contains(where:uncertain)
     }
     func totalsLabel(_ plan:SkillSharePlan) -> String {
         (hasUnresolvedOverlap(plan) ? "最大 " : "") + totals(plan).label
     }
-    func exceeds(_ plan: SkillSharePlan) -> Bool { let value = totals(plan); return value.files > plan.limits.files || value.size > plan.limits.bytes }
+    func exceeds(_ plan: SkillSharePlan) -> Bool {
+        // A mixed group has no per-path sizes. Each known retained path
+        // accounts for at least one file; the PC enforces the actual limits.
+        var minimum = totals(plan)
+        for group in plan.exclude where uncertain(group) {
+            let retained = group.paths.filter { path in !off.contains { path == $0 || path.hasPrefix($0 + "/") } }
+            minimum.files -= max(0,group.files - retained.count)
+            minimum.size -= group.size
+        }
+        return minimum.files > plan.limits.files || minimum.size > plan.limits.bytes
+    }
+    var hasCommaExclusion:Bool { off.contains { $0.contains(",") } }
     func url(base: String, id: String) throws -> URL {
+        // The PC splits once more after URL decoding, so escaping cannot protect a comma.
+        guard !hasCommaExclusion else { throw ClientError.invalidResponse }
         let order = ["backup","record","output","config","data","large"]
         return try TalkReadClient(base: base).request("skills/zip", query: [
             .init(name: "id",value: id), .init(name: "on",value: order.filter { on.contains($0) }.joined(separator: ",")),

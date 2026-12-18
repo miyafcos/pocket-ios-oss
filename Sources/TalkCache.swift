@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // Borrowed from CC Pocket (MIT, K9i-0/ccpocket @ a505794):
 // docs/design/network-resilience-sync.md "Phase 1: アプリ側 timeline cache".
@@ -34,17 +35,64 @@ struct TalkCache: Sendable {
         guard let file else { return nil }
         return (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
     }
-    func load() -> [TalkEvent] {
-        guard let file, let data = try? Data(contentsOf: file),
-              let events = try? JSONDecoder().decode([TalkEvent].self, from: data) else { return [] }
-        return events
+    struct Record: Codable, Sendable {
+        var events: [TalkEvent]
+        var agent: String?
+        var agentSessionID: String?
+        var source: String?
+
+        var agentProcess: String?
+
+        var conversation: TalkConversationIdentity {
+            TalkConversationIdentity(agent: agent, sessionID: agentSessionID, process: agentProcess)
+        }
+
+        func matches(_ response: TalkResponse) -> Bool {
+            // A stored copy needs a positive ID, even if two live reads of
+            // a Claude room can be identified by the route alone.
+            conversation.sessionID != nil && conversation.match(response.conversation) == .same
+                && source == response.source
+        }
     }
-    func save(_ events: [TalkEvent]) {
-        guard let directory, let file else { return }
-        let kept = Array(events.suffix(Self.limit))
-        guard !kept.isEmpty, let data = try? JSONEncoder().encode(kept) else { return }
+    func loadRecord() -> Record? {
+        guard let file, let data = try? Data(contentsOf: file) else { return nil }
+        if let record = try? JSONDecoder().decode(Record.self, from: data) { return record }
+        guard let events = try? JSONDecoder().decode([TalkEvent].self, from: data) else { return nil }
+        return Record(events: events)
+    }
+    func load() -> [TalkEvent] { loadRecord()?.events ?? [] }
+    // Only outstanding warm reads need a slot. Any foreground write to the
+    // same file retires its slot, even if the room has closed by receipt time.
+    private static let warming = OSAllocatedUnfairLock(initialState: [URL: UUID]())
+    func beginWarm() -> UUID {
+        let id = UUID()
+        if let file { Self.warming.withLock { $0[file] = id } }
+        return id
+    }
+    func endWarm(_ id: UUID) {
+        guard let file else { return }
+        Self.warming.withLock { if $0[file] == id { $0[file] = nil } }
+    }
+    @discardableResult func save(_ events: [TalkEvent], snapshot: TalkResponse? = nil, warmID: UUID? = nil) -> Bool {
+        guard let directory, let file else { return false }
+        if warmID != nil, let snapshot, let previous = loadRecord(), previous.matches(snapshot),
+           let last = previous.events.compactMap(\.cursor).max(),
+           (events.compactMap(\.cursor).max() ?? -1) < last { return false }
+        let record = Record(events: Array(events.suffix(Self.limit)), agent: snapshot?.agent,
+                            agentSessionID: snapshot?.agentSessionId, source: snapshot?.source,
+                            agentProcess: snapshot?.agentProcess)
+        guard let data = try? JSONEncoder().encode(record) else { return false }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try? data.write(to: file, options: .atomic)
+        // Check and commit together. A response losing the race cannot write
+        // between the room's save and its invalidation of the warm read.
+        return Self.warming.withLock { pending in
+            if let warmID {
+                guard pending[file] == warmID, !TalkCacheKeeper.openRooms.contains(sessionID) else { return false }
+            }
+            pending[file] = nil
+            do { try data.write(to: file, options: .atomic); return true }
+            catch { return false }
+        }
     }
     // Rooms that were not opened for a fortnight stop paying for disk.
     func prune(now: Date = .now) {

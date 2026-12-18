@@ -34,6 +34,7 @@ struct FrontMatterDocument: Equatable, Sendable {
     var raw: String?
     var body: String
     var failure: String?
+    var rawLines: [String] = []
     func value(_ key: String) -> FrontMatterValue? { fields.first { $0.key == key }?.value }
     var description: String? { value("description")?.text }
     var triggers: [String] { value("metadata")?.value("triggers")?.strings ?? [] }
@@ -52,19 +53,41 @@ struct FrontMatterDocument: Equatable, Sendable {
 }
 enum FrontMatter {
     struct Fault: Error, LocalizedError { let message: String; var errorDescription: String? { message } }
+    private static let limit = Fault(message:"先頭の設定が長すぎるか、入れ子が深すぎます")
+    private static func failed(_ reason:String,_ raw:String,_ body:String,_ lines:ArraySlice<String>)->FrontMatterDocument {
+        var pieces:[String] = []
+        for line in lines {
+            var rest = line[...]
+            while let end = rest.index(rest.startIndex,offsetBy:512,limitedBy:rest.endIndex), end < rest.endIndex {
+                pieces.append(String(rest[..<end])); rest = rest[end...]
+            }
+            pieces.append(String(rest))
+        }
+        return .init(raw:raw,body:body,failure:reason,rawLines:pieces)
+    }
     static func parse(_ source: String) -> FrontMatterDocument {
         let source = source.hasPrefix("\u{feff}") ? String(source.dropFirst()) : source
         let lines = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         guard lines.first?.trimmingCharacters(in: .whitespaces) == "---" else { return .init(body: source) }
         guard let end = lines.dropFirst().firstIndex(where: { ["---", "..."].contains($0.trimmingCharacters(in: .whitespaces)) }) else {
-            return .init(raw: source, body: "", failure: "先頭の設定が閉じられていません")
+            // Keep a short warning sample. A missing terminator must not
+            // turn the rest of a design document into a settings panel.
+            let sample = lines.prefix(64)
+            let raw = lines.count == sample.count ? source : sample.joined(separator:"\n")
+            let body = lines.dropFirst(sample.count).joined(separator:"\n")
+            return failed("先頭の設定が閉じられていません",raw,body,sample)
         }
         let raw = lines[0...end].joined(separator: "\n"), body = lines.dropFirst(end + 1).joined(separator: "\n")
+        guard raw.utf8.count <= 64 * 1024 else { return failed(limit.message,raw,body,lines[0...end]) }
         do { var reader = YAMLReader(lines: Array(lines[1..<end])); return .init(fields: try reader.fields(), raw: raw, body: body) }
-        catch { return .init(raw: raw, body: body, failure: error.localizedDescription) }
+        catch { return failed(error.localizedDescription,raw,body,lines[0...end]) }
     }
     private struct YAMLReader {
-        let lines: [String]; var position = 0
+        let lines: [String]; var position = 0; var remaining = 1024
+        mutating func consume() throws {
+            guard remaining > 0 else { throw FrontMatter.limit }
+            remaining -= 1
+        }
         func indent(_ line: String) -> Int { line.prefix(while: { $0 == " " }).count }
         func empty(_ line: String) -> Bool { line.trimmingCharacters(in: .whitespaces).isEmpty || line.trimmingCharacters(in: .whitespaces).hasPrefix("#") }
         mutating func skip() { while position < lines.count && empty(lines[position]) { position += 1 } }
@@ -74,7 +97,8 @@ enum FrontMatter {
             guard position == lines.count, case .mapping(let fields) = value else { throw Fault(message: "設定は名前と値で書いてください") }
             return fields
         }
-        mutating func node(level: Int) throws -> FrontMatterValue {
+        mutating func node(level: Int, depth:Int = 1) throws -> FrontMatterValue {
+            guard depth <= 24 else { throw FrontMatter.limit }
             skip(); guard position < lines.count else { return .scalar("") }
             if lines[position].trimmingCharacters(in: .whitespaces).hasPrefix("- ") {
                 var values: [FrontMatterValue] = []
@@ -82,7 +106,7 @@ enum FrontMatter {
                     skip(); guard position < lines.count, indent(lines[position]) == level else { break }
                     let line = String(lines[position].dropFirst(level))
                     guard line.hasPrefix("- ") else { throw Fault(message: "箇条書きと名前の並びが混ざっています") }
-                    position += 1; values.append(try readValue(String(line.dropFirst(2)), parent: level))
+                    try consume(); position += 1; values.append(try readValue(String(line.dropFirst(2)), parent: level,depth:depth))
                 }
                 return .sequence(values)
             }
@@ -91,17 +115,17 @@ enum FrontMatter {
                 skip(); guard position < lines.count, indent(lines[position]) >= level else { break }
                 guard indent(lines[position]) == level, !lines[position].hasPrefix("\t") else { throw Fault(message: "字下げがそろっていません") }
                 let line = String(lines[position].dropFirst(level))
-                guard let colon = separator(line, character: ":") else { throw Fault(message: "名前の後の : がありません") }
+                guard let colon = separator(line[...], character: ":") else { throw Fault(message: "名前の後の : がありません") }
                 let key = try scalar(String(line[..<colon]))
                 guard !key.isEmpty, seen.insert(key).inserted else { throw Fault(message: "設定の名前が空か重複しています") }
-                position += 1; result.append(.init(key: key, value: try readValue(String(line[line.index(after: colon)...]), parent: level)))
+                try consume(); position += 1; result.append(.init(key: key, value: try readValue(String(line[line.index(after: colon)...]), parent: level,depth:depth)))
             }
             return .mapping(result)
         }
-        mutating func readValue(_ input: String, parent: Int) throws -> FrontMatterValue {
+        mutating func readValue(_ input: String, parent: Int, depth:Int) throws -> FrontMatterValue {
             let text = input.trimmingCharacters(in: .whitespaces)
             if text.isEmpty || text.hasPrefix("#") {
-                skip(); if position < lines.count, indent(lines[position]) > parent { return try node(level: indent(lines[position])) }
+                skip(); if position < lines.count, indent(lines[position]) > parent { return try node(level: indent(lines[position]),depth:depth+1) }
                 return .scalar("")
             }
             if ["|", ">", "|-", ">-", "|+", ">+"].contains(text) {
@@ -121,13 +145,16 @@ enum FrontMatter {
                 else if !text.hasSuffix("+") { value = value.trimmingCharacters(in: .newlines) + "\n" }
                 return .scalar(value)
             }
-            if text.hasPrefix("[") || text.hasPrefix("{") { return try inline(text) }
+            if text.hasPrefix("[") || text.hasPrefix("{") { return try inline(text,depth:depth) }
             var joined = text
             if let first = joined.first, first == "\"" || first == "'" {
-                while !quotedClosed(joined, quote: first), position < lines.count, indent(lines[position]) > parent {
-                    joined += " " + lines[position].trimmingCharacters(in: .whitespaces); position += 1
+                var closed = quotedClosed(text.dropFirst(),quote:first)
+                while !closed, position < lines.count, indent(lines[position]) > parent {
+                    let part = lines[position].trimmingCharacters(in:.whitespaces)
+                    closed = quotedClosed(part[...],quote:first)
+                    joined += " " + part; position += 1
                 }
-                guard quotedClosed(joined, quote: first) else { throw Fault(message: "引用符が閉じられていません") }
+                guard closed else { throw Fault(message: "引用符が閉じられていません") }
             } else {
                 while position < lines.count, !empty(lines[position]), indent(lines[position]) > parent {
                     joined += " " + lines[position].trimmingCharacters(in: .whitespaces); position += 1
@@ -135,28 +162,35 @@ enum FrontMatter {
             }
             return .scalar(try scalar(joined))
         }
-        func inline(_ input: String) throws -> FrontMatterValue {
+        mutating func inline(_ input: String, depth:Int) throws -> FrontMatterValue {
             let text = input.trimmingCharacters(in: .whitespaces)
+            if depth > 24 && (text.hasPrefix("[") || text.hasPrefix("{")) { throw FrontMatter.limit }
             if text.hasPrefix("[") {
                 guard text.hasSuffix("]") else { throw Fault(message: "配列の ] がありません") }
-                return .sequence(try split(String(text.dropFirst().dropLast())).filter { !$0.isEmpty }.map { try inline($0) })
+                return .sequence(try split(text.dropFirst().dropLast()).map {
+                    try consume(); return try inline($0,depth:depth+1)
+                })
             }
             if text.hasPrefix("{") {
                 guard text.hasSuffix("}") else { throw Fault(message: "設定の } がありません") }
-                return .mapping(try split(String(text.dropFirst().dropLast())).filter { !$0.isEmpty }.map { part in
-                    guard let colon = separator(part, character: ":") else { throw Fault(message: "設定の : がありません") }
-                    return .init(key: try scalar(String(part[..<colon])), value: try inline(String(part[part.index(after: colon)...])))
+                return .mapping(try split(text.dropFirst().dropLast()).map { part in
+                    try consume()
+                    guard let colon = separator(part[...], character: ":") else { throw Fault(message: "設定の : がありません") }
+                    return .init(key: try scalar(String(part[..<colon])), value: try inline(String(part[part.index(after: colon)...]),depth:depth+1))
                 })
             }
             return .scalar(try scalar(text))
         }
-        func quotedClosed(_ text: String, quote: Character) -> Bool {
-            var escaped = false
-            for index in text.indices.dropFirst() {
-                let char = text[index]
+        func quotedClosed(_ text: Substring, quote: Character) -> Bool {
+            var escaped = false, index = text.startIndex
+            while index < text.endIndex {
+                let char = text[index]; text.formIndex(after:&index)
                 if escaped { escaped = false; continue }
                 if char == "\\" && quote == "\"" { escaped = true; continue }
-                if char == quote { return true }
+                if char == quote {
+                    if quote == "'", index < text.endIndex, text[index] == quote { text.formIndex(after:&index); continue }
+                    return true
+                }
             }
             return false
         }
@@ -175,7 +209,7 @@ enum FrontMatter {
             if let comment = text.range(of: " #") { return String(text[..<comment.lowerBound]) }
             return text
         }
-        func separator(_ text: String, character: Character) -> String.Index? {
+        func separator(_ text: Substring, character: Character) -> String.Index? {
             var quote: Character?; var escaped = false; var depth = 0
             for index in text.indices {
                 let char = text[index]
@@ -188,12 +222,19 @@ enum FrontMatter {
             }
             return nil
         }
-        func split(_ text: String) -> [String] {
+        func split(_ text: Substring) throws -> [String] {
             var result: [String] = []; var rest = text
-            while let index = separator(rest, character: ",") {
-                result.append(String(rest[..<index]).trimmingCharacters(in: .whitespaces)); rest = String(rest[rest.index(after: index)...])
+            while !rest.isEmpty {
+                let index = separator(rest, character:",") ?? rest.endIndex
+                let part = rest[..<index].trimmingCharacters(in:.whitespaces)
+                if !part.isEmpty {
+                    guard result.count < remaining else { throw FrontMatter.limit }
+                    result.append(part)
+                }
+                if index == rest.endIndex { break }
+                rest = rest[rest.index(after:index)...]
             }
-            result.append(rest.trimmingCharacters(in: .whitespaces)); return result
+            return result
         }
     }
 }

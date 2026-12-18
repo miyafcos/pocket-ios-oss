@@ -9,20 +9,24 @@ enum TalkWriteError: LocalizedError, Equatable {
         case .invalidMessage: "メッセージは1〜4000文字で入力してください。"
         case .forbidden: "この書き込みは許可されていません。"
         case .response(_, let message), .serverResponse(_, let message, _, _): message
-        case .deliveryUnconfirmed: "送達を確認できませんでした。履歴を確認してください。"
-        case .uncertain: "送達を確認できませんでした。履歴を確認してください。"
+        case .deliveryUnconfirmed: "届いたか確かめられませんでした。履歴を確認してください。"
+        case .uncertain: "届いたか確かめられませんでした。履歴を確認してください。"
         }
     }
 }
 enum TalkSession {
     static let shared = make(dryRun: false)
     static let dry = make(dryRun: true)
-    static func make(dryRun: Bool) -> URLSession {
+    /// Writes (`TalkMutationClient`). Every request it makes sets its own timeout (30 s, 50 s for a
+    /// typed answer), so this only has to be at least as long as the longest of them. Reads and the
+    /// other clients keep `shared` and its 30 s.
+    static let mutations = make(dryRun: false, requestTimeout: 60)
+    static func make(dryRun: Bool, requestTimeout: TimeInterval = 30) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         if dryRun { config.protocolClasses = [TalkDryRunProtocol.self] }
         // UI tests only (-PocketStub YES): a local slow server answers everything.
         if PocketStub.active { config.protocolClasses = [PocketStubProtocol.self] + (config.protocolClasses ?? []) }
-        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForRequest = requestTimeout
         return URLSession(configuration: config, delegate: TalkRedirectGuard(), delegateQueue: nil)
     }
 }
@@ -47,6 +51,11 @@ final class TalkDryRunProtocol: URLProtocol, @unchecked Sendable {
         var payload: [String: Any] = ["result": "delivered", "dryRun": true]
         if outcome == "failed" { code = 400; payload = ["error": "乾いた送信の失敗確認"] }
         else if outcome == "ambiguous" { code = 503; payload = ["error": "乾いた送信の送達不明確認"] }
+        else if path.hasSuffix("/push/device") {
+            let enabled = Self.bodyObject(of: request)?["enabled"] as? Bool
+            payload = ["ok": true, "registered": enabled == true, "configured": false]
+        }
+        else if path.hasSuffix("/push/test") { code = 409; payload = ["ok": false, "error": "noConfig"] }
         else if request.httpMethod == "DELETE" { payload["result"] = "canceled" }
         else if path.hasSuffix("/upload/stream") { payload["path"] = "DRY/attachment.mp4" }
         else if path.hasSuffix("/upload") { payload["path"] = "DRY/attachment.jpg" }
@@ -65,6 +74,18 @@ final class TalkDryRunProtocol: URLProtocol, @unchecked Sendable {
             let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "after" })?.value.flatMap(Int.init) ?? 0
             payload = HermesDryTurn.view(after: after)
+        }
+        else if path.hasSuffix("/rename") {
+            let body = Self.bodyObject(of: request) ?? [:]
+            payload = ["sessionId": path.split(separator: "/").dropLast().last.map(String.init) ?? "dry-pty",
+                       "label": body["label"] ?? "dry-label", "dryRun": true]
+        }
+        else if path.hasSuffix("/tab/close") {
+            let body = Self.bodyObject(of: request) ?? [:]
+            payload = ["closed": true, "tabId": body["tabId"] ?? "dry-tab",
+                       "terminalSessionId": body["terminalSessionId"] ?? "dry-pty",
+                       "paneId": "dry-pane", "workspaceId": "dry-ws", "paneRemoved": false,
+                       "state": "idle", "dryRun": true]
         }
         else if path.hasSuffix("/launch") {
             // The shape the launcher sheet decodes, with no session id: a tab
@@ -117,6 +138,16 @@ struct TalkMutationResult: Decodable, Sendable {
     var id: String?
     var path: String?
     var dryRun: Bool?
+    var opened: String? = nil
+    var status: String?
+    var createdAt: String?
+    var requestId: String? = nil
+    var deliveryState: String? = nil
+
+    func confirmsAnswer(_ expected: String?) -> Bool {
+        guard let expected, !expected.isEmpty else { return false }
+        return result == "delivered" && requestId == expected && deliveryState == "received"
+    }
 }
 struct TalkMutationClient: Sendable {
     let base: String
@@ -128,28 +159,89 @@ struct TalkMutationClient: Sendable {
          arguments: [String] = ProcessInfo.processInfo.arguments, dryOutcome: String = "delivered") {
         self.base = base; self.sessionID = sessionID
         dryRun = TalkLaunch.isDryRun(arguments: arguments)
-        self.session = session ?? (dryRun ? TalkSession.dry : TalkSession.shared)
+        self.session = session ?? (dryRun ? TalkSession.dry : TalkSession.mutations)
         self.dryOutcome = dryOutcome
     }
     enum Operation: Sendable {
-        case send(String), cancel(String), ask(TalkAsk, String, Set<Int>), upload(Data, String)
+        case send(String, idempotencyKey: String? = nil)
+        case cancel(String), ask(TalkAsk, String, TalkAskAnswer, freeTextAllowed: Bool = false), upload(Data, String)
+        case launchReservation(tabID: String, id: String, text: String)
+    }
+    func liveLog(_ operation: Operation, result: String?) -> String {
+        let kind = switch operation {
+        case .send: "send"
+        case .ask: "ask"
+        case .cancel: "cancel"
+        case .upload: "upload"
+        case .launchReservation: "reservation"
+        }
+        let outcome = switch result {
+        case "delivered": "delivered"
+        case "reserved": "reserved"
+        case "canceled": "canceled"
+        default: "other"
+        }
+        return "live_mutation_result operation=\(kind) result=\(outcome)"
     }
     static func body(for ask: TalkAsk, fingerprint: String, selected: Set<Int>) throws -> Data {
+        try body(for: ask, fingerprint: fingerprint, answer: .choices(selected))
+    }
+    /// `freeTextAllowed` is the server's own word for this question; a typed
+    /// answer is never built without it, and never for a card that offers no row for it.
+    static func body(for ask: TalkAsk, fingerprint: String, answer: TalkAskAnswer,
+                     freeTextAllowed: Bool = false) throws -> Data {
         if ask.kind == "review" {
+            guard ask.reviewComplete else { throw TalkWriteError.forbidden }
+            if case .text = answer { throw TalkWriteError.forbidden }
             return try JSONSerialization.data(withJSONObject: ["fingerprint": fingerprint, "submit": true])
         }
-        let allowed = Set(ask.visibleOptions.filter(TalkAsk.choosable).compactMap(\.index))
-        let picks = selected.intersection(allowed).sorted()
-        guard let question = ask.question, !question.isEmpty, !picks.isEmpty,
-              ask.multi_select == true || picks.count == 1 else { throw TalkWriteError.forbidden }
-        let answer: Any = ask.multi_select == true ? picks : picks[0]
-        return try JSONSerialization.data(withJSONObject: ["fingerprint": fingerprint, "answers": [question: answer]])
+        switch answer {
+        case .choices(let selected):
+            let allowed = Set(ask.visibleOptions.filter(TalkAsk.choosable).compactMap(\.index))
+            let picks = selected.intersection(allowed).sorted()
+            guard let question = ask.question, !question.isEmpty, !picks.isEmpty,
+                  ask.multi_select == true || picks.count == 1 else { throw TalkWriteError.forbidden }
+            let value: Any = ask.multi_select == true ? picks : picks[0]
+            return try JSONSerialization.data(withJSONObject: ["fingerprint": fingerprint, "answers": [question: value]])
+        case .text(let typed):
+            guard ask.offersFreeText(serverAllows: freeTextAllowed), let question = ask.question, !question.isEmpty
+            else { throw TalkWriteError.forbidden }
+            guard let text = TalkAskFreeText.check(typed).text else { throw TalkWriteError.invalidMessage }
+            return try JSONSerialization.data(withJSONObject: ["fingerprint": fingerprint,
+                                                               "answers": [question: ["text": text]]])
+        }
     }
-    func perform(_ operation: Operation, terminalSessionID: String? = nil) async throws -> TalkMutationResult {
+    /// The server gives answer-ask 30 seconds and reads before and after it, so a typed
+    /// answer waits longer than the usual 30. Choices keep the usual wait.
+    static func timeout(for operation: Operation) -> TimeInterval {
+        if case .ask(_, _, .text, _) = operation { return 50 }
+        return 30
+    }
+    enum WritePaused: Error { case beforeRequest }
+
+    func perform(_ operation: Operation, terminalSessionID: String? = nil, agyIdentity: TalkAgyIdentity? = nil,
+                 terminalTarget: TalkTerminalTarget? = nil, specSwitch: Bool = false,
+                 deadline: TalkReadDeadline? = nil, beforeSend: (@MainActor @Sendable () async -> Bool)? = nil) async throws -> TalkMutationResult {
+        // Token reads precede the write, including renewal after an explicit refusal.
+        // Ordinary sends and launch follow-ups keep their own error handling.
+        func token() async throws -> String {
+            do { return try await PocketCSRF.shared.token(base: base, session: session, deadline: deadline) }
+            catch {
+                if specSwitch { throw WritePaused.beforeRequest }
+                if case .send = operation, deadline != nil { throw WritePaused.beforeRequest }
+                if case .ask = operation { throw WritePaused.beforeRequest }
+                throw error
+            }
+        }
         guard Destination.validID(sessionID) else { throw TalkWriteError.forbidden }
         let endpoint: String, method: String, body: Data
+        var sendKey: String?
         switch operation {
-        case .send(let value):
+        case .send(let value, let key):
+            if agyIdentity != nil {
+                guard terminalSessionID == sessionID, let key else { throw TalkWriteError.forbidden }
+                sendKey = key
+            }
             let normalized = TalkSendText.normalize(value)
             guard TalkSendText.valid(normalized) else { throw TalkWriteError.invalidMessage }
             let text = normalized
@@ -159,32 +251,46 @@ struct TalkMutationClient: Sendable {
             } else { endpoint = "talk/\(sessionID)/send" }
             method = "POST"
             body = try JSONSerialization.data(withJSONObject: ["text": text, "normalizedCharacters": TalkSendText.changedCount(value)])
+        case .launchReservation(let tabID, let id, let text):
+            guard Destination.validID(tabID), Destination.validID(id), TalkSendText.valid(text) else {
+                throw TalkWriteError.forbidden
+            }
+            endpoint = "launch/reservations"; method = "POST"
+            body = try JSONSerialization.data(withJSONObject: [
+                "id": id, "tabId": tabID, "sessionId": sessionID, "text": text,
+            ])
         case .cancel(let id):
             guard Destination.validID(id) else { throw TalkWriteError.forbidden }
             endpoint = "reservations/\(id)"; method = "DELETE"; body = Data("{}".utf8)
-        case .ask(let ask, let fingerprint, let selected):
+        case .ask(let ask, let fingerprint, let answer, let freeTextAllowed):
             guard !fingerprint.isEmpty else { throw TalkWriteError.forbidden }
             endpoint = "talk/\(sessionID)/ask"; method = "POST"
-            body = try Self.body(for: ask, fingerprint: fingerprint, selected: selected)
+            body = try Self.body(for: ask, fingerprint: fingerprint, answer: answer, freeTextAllowed: freeTextAllowed)
         case .upload(let data, let agent):
-            guard data.count <= 12 * 1024 * 1024, ["claude", "codex"].contains(agent) else { throw TalkWriteError.forbidden }
+            guard data.count <= 12 * 1024 * 1024, ["claude", "codex", "agy"].contains(agent) else { throw TalkWriteError.forbidden }
             endpoint = "upload"; method = "POST"
             body = try JSONSerialization.data(withJSONObject: ["dataBase64": data.base64EncodedString(), "mime": "image/jpeg", "seatKind": agent])
         }
         var request = try TalkReadClient(base: base).request(endpoint)
-        request.httpMethod = method; request.httpBody = body
-        request.timeoutInterval = 30
+        request.httpMethod = method
+        if let terminalTarget {
+            guard case .send = operation, agyIdentity == nil, let terminalSessionID else { throw TalkWriteError.forbidden }
+            request.httpBody = try terminalTarget.adding(to: body, session: terminalSessionID)
+        } else { request.httpBody = try agyIdentity?.addingExpectedFields(to: body) ?? body }
+        request.timeoutInterval = Self.timeout(for: operation)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let sendKey { request.setValue(sendKey, forHTTPHeaderField: "Idempotency-Key") }
         request.setValue(try PocketCSRF.origin(base), forHTTPHeaderField: "Origin")
         if !dryRun {
             // The token is kept per server and reused: fetching /session before
             // every write put a whole round trip in front of each message.
-            request.setValue(try await PocketCSRF.shared.token(base: base, session: session), forHTTPHeaderField: "X-Pocket-CSRF")
+            request.setValue(try await token(), forHTTPHeaderField: "X-Pocket-CSRF")
         } else {
             request.setValue("YES", forHTTPHeaderField: "X-Pocket-Native-Dry")
             request.setValue(dryOutcome, forHTTPHeaderField: "X-Pocket-Dry-Outcome")
             request.setValue("native-dry-only", forHTTPHeaderField: "X-Pocket-CSRF")
         }
+        if let beforeSend, await !beforeSend() { throw WritePaused.beforeRequest }
         var (data, response) = try await session.data(for: request, delegate: PocketHTTPMetrics.shared)
         // `csrfDenied` is the server refusing the token before acting on anything
         // (a restarted server has a new one): fetch it again and send once more.
@@ -192,13 +298,19 @@ struct TalkMutationClient: Sendable {
         if !dryRun, (response as? HTTPURLResponse)?.statusCode == 403,
            (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String == "csrfDenied" {
             await PocketCSRF.shared.forget(base: base)
-            request.setValue(try await PocketCSRF.shared.token(base: base, session: session), forHTTPHeaderField: "X-Pocket-CSRF")
+            request.setValue(try await token(), forHTTPHeaderField: "X-Pocket-CSRF")
+            if let beforeSend, await !beforeSend() { throw WritePaused.beforeRequest }
             (data, response) = try await session.data(for: request, delegate: PocketHTTPMetrics.shared)
         }
         guard let response = response as? HTTPURLResponse else { throw TalkWriteError.uncertain }
         guard (200..<300).contains(response.statusCode) else {
             let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             let error = value?["error"] as? String
+            if case .ask = operation, response.statusCode == 409, error == "askChanged",
+               let reason = value?["answerBlockedReason"] as? String ?? value?["reason"] as? String,
+               reason == "conversationUnavailable" || reason == "stateUnavailable" {
+                throw TalkWriteError.response(409, reason)
+            }
             if case .send = operation, let error {
                 throw TalkWriteError.serverResponse(response.statusCode, error,
                                                     value?["reason"] as? String, value?["code"] as? String)
@@ -208,12 +320,17 @@ struct TalkMutationClient: Sendable {
         let result = try JSONDecoder().decode(TalkMutationResult.self, from: data)
         if !dryRun {
             Logger(subsystem: "dev.miyazaki.pocket", category: "TalkNative")
-                .info("live_mutation_result session=\(self.sessionID, privacy: .public) result=\(result.result ?? "", privacy: .public)")
+                .info("\(self.liveLog(operation, result: result.result), privacy: .public)")
         }
         return result
     }
 }
 enum TalkSendText {
+    static let limit = 4000
+    static func lengthNotice(_ normalized: String) -> String? {
+        let excess = normalized.unicodeScalars.count - limit
+        return excess > 0 ? "\(limit)文字までです。\(excess)文字減らしてください。" : nil
+    }
     static func normalize(_ value: String) -> String {
         var value = value.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         for marker in ["\u{000B}", "\u{000C}", "\u{0085}", "\u{2028}", "\u{2029}"] {
@@ -225,7 +342,7 @@ enum TalkSendText {
         }))
     }
     static func valid(_ value: String) -> Bool {
-        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && value.unicodeScalars.count <= 4000
+        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && value.unicodeScalars.count <= limit
     }
     static func changedCount(_ value: String) -> Int {
         value.unicodeScalars.filter { (0...9).contains($0.value) || (11...31).contains($0.value)

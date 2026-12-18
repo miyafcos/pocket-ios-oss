@@ -21,7 +21,7 @@ struct SkillPageScreen: View {
     @State private var headScrolled = false
     @State private var settingsOpen = false
     @State private var nextSkill:ShelfSkill?
-    @State private var route:FileRoute?
+    @State private var navigation = DocViewerNavigation()
     @State private var safari:DocViewerShareItem?
     private var category:SkillCategory { payload.categories.first { $0.id == skill.category } ?? .init(id:skill.category) }
     private var single:Bool { files?.single ?? (skill.kind == "command") }
@@ -53,7 +53,7 @@ struct SkillPageScreen: View {
                     .background { if DocViewerScrollProbeState.enabled(skill.docPath ?? "") { DocViewerScrollProbeHost(path:skill.docPath ?? "",bytes:model?.data?.count ?? 0,ready:model?.markdown != nil) } }
             }.accessibilityIdentifier("skill.page")
                 .onScrollGeometryChange(for:Bool.self) { $0.contentOffset.y > 80 } action: { _,value in headScrolled = value }
-                .onChange(of:state.scrollTo) { _,id in if let id { proxy.scrollTo(id,anchor:.top) } }
+                .onChange(of:state.scrollRequest) { _,_ in if let id = state.scrollTo { proxy.scrollTo(id,anchor:.top) } }
                 .onChange(of:state.query) { _,_ in state.search(model?.markdown?.blocks ?? []) }
         }
         .background(Color(uiColor:.systemBackground))
@@ -67,7 +67,7 @@ struct SkillPageScreen: View {
             if skill.hasDocument {
                 ToolbarItem(placement:.topBarTrailing) { Button { showShare = true } label: { Image(systemName:"square.and.arrow.up") }.accessibilityIdentifier("skill.share").accessibilityLabel("スキルを共有") }
                 ToolbarItem(placement:.topBarTrailing) {
-                    Menu { Button("原文で見る") { state.showRaw = true }.accessibilityIdentifier("doc.raw") } label: { Image(systemName:"ellipsis") }.accessibilityIdentifier("viewer.more")
+                    Menu { Button("原文で見る") { state.showRaw = true }.disabled(model?.text == nil).accessibilityIdentifier("doc.raw") } label: { Image(systemName:"ellipsis") }.accessibilityIdentifier("viewer.more")
                 }
             }
         }
@@ -81,16 +81,17 @@ struct SkillPageScreen: View {
         .overlay(alignment:.bottomLeading) { DocReaderDebug(document:model?.markdown) }
         .overlay(alignment:.topTrailing) { DocViewerScrollProbeControls(path:skill.docPath ?? "") }
         .sheet(isPresented:$showShare) { SkillShareScreen(skill:skill,base:base,initial:files) }
-        .sheet(isPresented:$state.showRaw) { DocRawScreen(text:model?.text ?? "",title:FileOpen.name(skill.docPath ?? "SKILL.md")) }
+        .sheet(isPresented:$state.showRaw) { DocRawScreen(text:model?.text ?? "",title:FileOpen.name(skill.docPath ?? "SKILL.md"),truncated:model?.truncated == true) }
         .sheet(item:$safari) { DocSafariView(url:$0.url) }
         .navigationDestination(item:$nextSkill) { SkillPageScreen(skill:$0,payload:payload,preferences:preferences,base:base) }
-        .navigationDestination(item:$route) { FileRouteContent(route:$0) }
+        .navigationDestination(item:$navigation.route) { FileRouteContent(route:$0) }
         .environment(\.openURL,OpenURLAction { url in openLink(url.absoluteString); return .handled })
         .task { await model?.load() }
         .task { await loadFiles() }
+        .onChange(of:tab) { _,_ in navigation.cancel() }
         .task(id:copied) { if copied { try? await Task.sleep(for:.seconds(1.5)); if !Task.isCancelled { copied = false } } }
         .onAppear { DocViewerMetrics.shared.startWatch(owner:watchID) }
-        .onDisappear { DocViewerMetrics.shared.stopWatch(owner:watchID) }
+        .onDisappear { navigation.cancel(); DocViewerMetrics.shared.stopWatch(owner:watchID) }
     }
     private var header:some View {
         VStack(alignment:.leading,spacing:10) {
@@ -124,6 +125,7 @@ struct SkillPageScreen: View {
     }
     @ViewBuilder private var content:some View {
         if let document = model?.markdown {
+            if model?.truncated == true { DocLineLimitNote() }
             if document.frontMatter.failure != nil { DocFrontMatterPanel(document:document.frontMatter) }
             else { cards(document.frontMatter) }
             Text("SKILL.md の本文").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top,10)
@@ -145,7 +147,7 @@ struct SkillPageScreen: View {
                     VStack(alignment:.leading,spacing:7) {
                         Text(item.explanation).font(.callout).foregroundStyle(.secondary)
                         if let id = item.skillID, let other = payload.skills.first(where:{ $0.id == id }) {
-                            Button { DocViewerMetrics.shared.begin("page"); nextSkill = other } label: {
+                            Button { navigation.cancel(); DocViewerMetrics.shared.begin("page"); nextSkill = other } label: {
                                 HStack(spacing:8) {
                                     SkillShelfIcon(skill:other,category:payload.categories.first { $0.id == other.category } ?? .init(id:other.category),size:22)
                                     Text(other.label).font(.callout.weight(.semibold)); Spacer(minLength:0); Image(systemName:"chevron.right").font(.caption)
@@ -225,19 +227,21 @@ struct SkillPageScreen: View {
         return switch DocText.suffix(entry.name) { case "md": .blue; case "py": .yellow; case "json","jsonl": .green; case "html","htm": .orange; default: .secondary }
     }
     private func open(_ entry:SkillFileEntry,files:SkillFilesPayload) {
+        navigation.cancel()
         if entry.dir && !entry.collapsed {
             if expanded.contains(entry.path) { expanded.remove(entry.path) } else { expanded.insert(entry.path) }
-        } else if entry.dir { route = .folder(.init(base:base,path:files.absolutePath(entry),name:entry.name)) }
+        } else if entry.dir { navigation.route = .folder(.init(base:base,path:files.absolutePath(entry),name:entry.name)) }
         else {
             DocViewerMetrics.shared.begin("viewer")
-            Task { let opener = FileOpener(base:base); await opener.open(files.absolutePath(entry)); route = opener.route }
+            navigation.open(files.absolutePath(entry),base:base)
         }
     }
     private func openLink(_ link:String) {
+        navigation.cancel()
         switch DocLink.resolve(link,relativeTo:skill.docPath ?? "") {
         case .web(let url): safari = .init(url:url)
-        case .file(let path): Task { let opener = FileOpener(base:base); await opener.open(path); route = opener.route }
-        case .heading(let title): state.scrollTo = model?.markdown?.blocks.first { $0.text == title }?.id
+        case .file(let path,let heading): navigation.open(path,base:base,heading:heading)
+        case .heading(let title): state.scrollTo = model?.markdown?.headingID(title)
         case .unsupported: break
         }
     }

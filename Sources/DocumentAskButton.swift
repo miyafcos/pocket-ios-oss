@@ -1,13 +1,44 @@
 import SwiftUI
 
-extension View {
-    func documentAsk(_ reference: DocumentAskReference?, originSessionID: String? = nil) -> some View {
-        modifier(DocumentAskButton(reference: reference, originSessionID: originSessionID))
-    }
-    func documentAskFromToolbar(_ reference: DocumentAskReference?, originSessionID: String? = nil, open: Binding<Bool>) -> some View {
-        modifier(DocumentAskButton(reference: reference, originSessionID: originSessionID, floating: false, toolbarOpen: open))
-    }
+/// File readers anywhere in the sheet's navigation stack hand the route to
+/// the sheet owner, which opens it only after SwiftUI reports dismissal.
+typealias DocumentAskTalkRoute = @MainActor @Sendable () -> Void
 
+struct DocumentAskSheetTalk: Sendable {
+    let openAfterDismissal: @MainActor @Sendable (@escaping DocumentAskTalkRoute) -> Void
+}
+
+private struct DocumentAskSheetTalkKey: EnvironmentKey {
+    static let defaultValue: DocumentAskSheetTalk? = nil
+}
+
+extension EnvironmentValues {
+    var documentAskSheetTalk: DocumentAskSheetTalk? {
+        get { self[DocumentAskSheetTalkKey.self] }
+        set { self[DocumentAskSheetTalkKey.self] = newValue }
+    }
+}
+
+extension View {
+    func documentAsk(_ reference: DocumentAskReference?) -> some View {
+        modifier(DocumentAskButton(reference: reference))
+    }
+    func documentAskFromToolbar(_ reference: DocumentAskReference?, open: Binding<Bool>) -> some View {
+        modifier(DocumentAskButton(reference: reference, floating: false, toolbarOpen: open))
+    }
+}
+
+extension DocumentAskDelivery {
+    @MainActor func present(from sender: DocumentAsk, current: DocumentAsk?, close: () -> Void,
+                            notify: (String, Destination) -> Void, openTalk: (Destination) -> Void) {
+        // The receipt belongs to the reader. Only dismiss the draft that was sent.
+        if let current, current.base == sender.base, current.reference.id == sender.reference.id,
+           current.draft.revision == sender.draft.revision { close() }
+        switch self {
+        case .notice(let message, let destination): notify(message, destination)
+        case .launch(let id): openTalk(.launchTalk(id))
+        }
+    }
 }
 
 private struct DocumentAskNotice: Identifiable {
@@ -20,11 +51,10 @@ private struct DocumentAskNotice: Identifiable {
 /// the reader, so the document remains scrollable while an instruction is typed.
 private struct DocumentAskButton: ViewModifier {
     let reference: DocumentAskReference?
-    let originSessionID: String?
     var floating = true
     var toolbarOpen: Binding<Bool>? = nil
     @Environment(PocketStore.self) private var pocket
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.documentAskSheetTalk) private var sheetTalk
     @State private var model: DocumentAsk?
     @State private var notice: DocumentAskNotice?
 
@@ -33,8 +63,7 @@ private struct DocumentAskButton: ViewModifier {
             .overlay(alignment: .bottomTrailing) {
                 if floating, let reference, model == nil {
                     Button {
-                        model = DocumentAsk(reference: reference, base: pocket.base,
-                                            originSessionID: originSessionID, recent: pocket.recent)
+                        model = DocumentAsk(reference: reference, base: pocket.base)
                     } label: {
                         Image(systemName: "text.bubble")
                             .font(.system(size: 23, weight: .semibold))
@@ -53,9 +82,12 @@ private struct DocumentAskButton: ViewModifier {
                 if let model {
                     DocumentAskBar(model: model, pocket: pocket, close: {
                         self.model = nil; toolbarOpen?.wrappedValue = false
-                    }, sent: { message, destination in
-                        self.model = nil; toolbarOpen?.wrappedValue = false
-                        notice = DocumentAskNotice(text: message, destination: destination)
+                    }, sent: { delivery in
+                        delivery.present(from: model, current: self.model, close: {
+                            self.model = nil; toolbarOpen?.wrappedValue = false
+                        }, notify: { message, destination in
+                            notice = DocumentAskNotice(text: message, destination: destination)
+                        }, openTalk: openTalk)
                     })
                 }
             }
@@ -63,9 +95,8 @@ private struct DocumentAskButton: ViewModifier {
                 if let notice {
                     VStack(spacing: 8) {
                         Text(notice.text).accessibilityIdentifier("doc.ask.notice")
-                        Button("トークを開く") {
-                            if originSessionID != nil { dismiss() }
-                            pocket.navigationPath = [notice.destination]
+                        Button(Copy.documentAskOpenTalk) {
+                            openTalk(notice.destination)
                             self.notice = nil
                         }
                         .accessibilityIdentifier("doc.ask.openTalk")
@@ -77,11 +108,14 @@ private struct DocumentAskButton: ViewModifier {
             }
             .onChange(of: reference?.id) {
                 // A link in the still-interactive reader can open another document.
-                // Its instruction must not inherit the previous document's target.
+                // Its instruction must use the newly opened document's reference.
                 model = nil; toolbarOpen?.wrappedValue = false
             }
+            .onChange(of: pocket.base) {
+                model = nil; notice = nil; toolbarOpen?.wrappedValue = false
+            }
             .onChange(of: toolbarOpen?.wrappedValue) { _, open in
-                if open == true, let reference { model = DocumentAsk(reference: reference, base: pocket.base, originSessionID: originSessionID, recent: pocket.recent) }
+                if open == true, let reference { model = DocumentAsk(reference: reference, base: pocket.base) }
                 else if open == false { model = nil }
             }
             .task(id: notice?.id) {
@@ -89,5 +123,16 @@ private struct DocumentAskButton: ViewModifier {
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
                 notice = nil
             }
+    }
+
+    private func openTalk(_ destination: Destination) {
+        let pocket = pocket
+        let base = pocket.base
+        let open: DocumentAskTalkRoute = {
+            guard pocket.base == base else { return }
+            pocket.navigationPath = [destination]
+        }
+        if let sheetTalk { sheetTalk.openAfterDismissal(open) }
+        else { open() }
     }
 }

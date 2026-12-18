@@ -1,0 +1,261 @@
+{
+  "_source": "Antigravity CLI 1.5.12のコマンド説明をもとにした互換表示用の一覧。CLIの版によって使えるコマンドは異なる。",
+  "commands": [
+    {
+      "name": "add-dir",
+      "category": "arg",
+      "ja": "作業場所にフォルダを追加",
+      "argHint": "[フォルダ]"
+    },
+    {
+      "name": "agents",
+      "category": "terminal",
+      "ja": "カスタムエージェントの一覧を表示"
+    },
+    {
+      "name": "artifact",
+      "category": "terminal",
+      "ja": "成果物を確認"
+    },
+    {
+      "name": "btw",
+      "category": "arg",
+      "ja": "いまの作業を止めずに質問",
+      "argHint": "[質問]"
+    },
+    {
+      "name": "changelog",
+      "category": "terminal",
+      "ja": "変更履歴を表示"
+    },
+    {
+      "name": "clear",
+      "category": "irreversible",
+      "ja": "新しい会話を開始 (/new)"
+    },
+    {
+      "name": "codesearch",
+      "category": "arg",
+      "ja": "作業場所のコードを検索 (/cs、/search)",
+      "argHint": "[検索語]"
+    },
+    {
+      "name": "config",
+      "category": "terminal",
+      "ja": "設定を表示 (/settings)"
+    },
+    {
+      "name": "context",
+      "category": "terminal",
+      "ja": "コンテキストの使用量を表示"
+    },
+    {
+      "name": "copy",
+      "category": "terminal",
+      "ja": "直近の回答を PC のクリップボードにコピー"
+    },
+    {
+      "name": "credits",
+      "category": "terminal",
+      "ja": "クレジットの残量を表示"
+    },
+    {
+      "name": "diff",
+      "category": "terminal",
+      "ja": "未コミットの変更やターンごとの差分を表示"
+    },
+    {
+      "name": "effort",
+      "category": "arg",
+      "ja": "思考量を設定",
+      "argHint": "[low | medium | high | xhigh | max]"
+    },
+    {
+      "name": "exit",
+      "category": "terminal",
+      "ja": "Antigravity を終了 (/quit)"
+    },
+    {
+      "name": "feedback",
+      "category": "terminal",
+      "ja": "Antigravity へのフィードバックを送る"
+    },
+    {
+      "name": "fork",
+      "category": "terminal",
+      "ja": "現在の会話を分岐する (/branch)"
+    },
+    {
+      "name": "help",
+      "category": "terminal",
+      "ja": "ヘルプを表示"
+    },
+    {
+      "name": "hooks",
+      "category": "terminal",
+      "ja": "ツール操作のフックを設定"
+    },
+    {
+      "name": "keybindings",
+      "category": "terminal",
+      "ja": "キーボードショートカットを設定"
+    },
+    {
+      "name": "logout",
+      "category": "terminal",
+      "ja": "Antigravity からログアウト"
+    },
+    {
+      "name": "mcp",
+      "category": "terminal",
+      "ja": "MCP サーバーを管理"
+    },
+    {
+      "name": "model",
+      "category": "terminal",
+      "ja": "モデルを選択"
+    },
+    {
+      "name": "open",
+      "category": "terminal",
+      "ja": "ファイルを開く、またはファイルの一覧を表示"
+    },
+    {
+      "name": "permissions",
+      "category": "terminal",
+      "ja": "ツールの権限を設定"
+    },
+    {
+      "name": "plugin",
+      "category": "terminal",
+      "ja": "プラグインを管理"
+    },
+    {
+      "name": "projects",
+      "category": "terminal",
+      "ja": "プロジェクトを作成・編集"
+    },
+    {
+      "name": "record",
+      "category": "terminal",
+      "ja": "マイクでプロンプトを入力"
+    },
+    {
+      "name": "remote-control",
+      "category": "terminal",
+      "ja": "現在のセッションの遠隔操作を有効にする"
+    },
+    {
+      "name": "rename",
+      "category": "arg",
+      "ja": "現在の会話の名前を変更",
+      "argHint": "[新しい名前]"
+    },
+    {
+      "name": "resume",
+      "category": "terminal",
+      "ja": "過去の会話を選んで再開 (/switch、/conversation)"
+    },
+    {
+      "name": "rewind",
+      "category": "terminal",
+      "ja": "以前のメッセージまで会話を巻き戻す (/undo)"
+    },
+    {
+      "name": "skills",
+      "category": "terminal",
+      "ja": "利用できるスキルを表示"
+    },
+    {
+      "name": "statusline",
+      "category": "terminal",
+      "ja": "状態の行の表示を切り替える"
+    },
+    {
+      "name": "tasks",
+      "category": "terminal",
+      "ja": "バックグラウンドの作業を表示"
+    },
+    {
+      "name": "title",
+      "category": "terminal",
+      "ja": "端末ウィンドウのタイトル表示を切り替える"
+    },
+    {
+      "name": "usage",
+      "category": "terminal",
+      "ja": "モデルの利用枠を確認 (/quota)"
+    },
+    {
+      "name": "voice",
+      "category": "terminal",
+      "ja": "音声入力やエージェントとの音声会話を始める"
+    },
+    {
+      "name": "goal",
+      "category": "arg",
+      "ja": "指定した目標の完了まで作業する",
+      "argHint": "[目標]"
+    },
+    {
+      "name": "compact",
+      "category": "text",
+      "ja": "今までの会話を要約する"
+    },
+    {
+      "name": "schedule",
+      "category": "terminal",
+      "ja": "同じ指示を繰り返す予定を設定"
+    },
+    {
+      "name": "browser",
+      "category": "terminal",
+      "ja": "ブラウザー操作を担当するエージェントを呼ぶ"
+    },
+    {
+      "name": "plan",
+      "category": "text",
+      "ja": "作業に取りかかる前に計画を立てる"
+    },
+    {
+      "name": "grill-me",
+      "category": "text",
+      "ja": "計画をすり合わせるための質問を受ける"
+    },
+    {
+      "name": "teamwork",
+      "category": "terminal",
+      "ja": "複数のエージェントに作業を振り分ける"
+    },
+    {
+      "name": "learn",
+      "category": "text",
+      "ja": "最近の成功や修正を振り返る"
+    },
+    {
+      "name": "boost",
+      "category": "terminal",
+      "ja": "Boost で複数のエージェントを使う"
+    },
+    {
+      "name": "agy-customizations",
+      "category": "text",
+      "ja": "Antigravity の設定方法を確認"
+    },
+    {
+      "name": "antigravity-guide",
+      "category": "text",
+      "ja": "Antigravity の使い方を確認"
+    },
+    {
+      "name": "run-workflow",
+      "category": "terminal",
+      "ja": "ワークフローを作成・実行"
+    },
+    {
+      "name": "swarm",
+      "category": "terminal",
+      "ja": "複数のエージェントで作業するプレビュー機能"
+    }
+  ]
+}

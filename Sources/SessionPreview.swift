@@ -32,18 +32,11 @@ enum SessionPreview {
         asset(for: agentMark(tab, launchTarget: launchTarget))
     }
     static func asset(for mark: String) -> String? {
-        switch mark {
-        case "CC": "AppClaude"
-        case "CX": "AppCodex"
-        case "HX": "AppHybrid"
-        case "G": "AgentGrok"
-        case "shell": nil
-        default: "AgentUnknown"
-        }
+        mark == "shell" ? nil : AppIdentity.asset(mark)
     }
     static func automaticName(_ label: String) -> Bool {
         let value = label.lowercased()
-        return ["claude", "codex", "powershell", "pwsh", "bash", "zsh", "cmd", "node", "python"].contains(value)
+        return ["claude", "codex", "agy", "powershell", "pwsh", "bash", "zsh", "cmd", "node", "python"].contains(value)
             || value.range(of: #"^(claude|codex|claude-codex|claude-codex-open|grok|agy|hermes|shell)-\d{6}$"#,
                            options: .regularExpression) != nil
     }
@@ -63,6 +56,13 @@ enum SessionPreview {
             if let name = value?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty { return name }
         }
         return topicName(tab) ?? originalName(tab)
+    }
+
+    /// The row as the list shows it once the seat has been given `name`.
+    static func renamed(_ tab: SessionRow, to name: String) -> SessionRow {
+        var row = tab
+        row.displayName = name; row.display_name = name; row.label = name; row.title = name
+        return row
     }
 
     static func originalLabelPrefix(_ tab: SessionRow) -> String {
@@ -116,10 +116,12 @@ enum SessionPreview {
             case "claude", "claude-handoff": agent = "Claude Code"
             case "claude-codex", "claude-codex-open": agent = "claude-codex"
             case "codex", "codex-handoff": agent = "Codex"
+            case "agy", "antigravity": agent = "Antigravity"
             case "", "none": agent = nil
             default: agent = launchTarget
             }
         }
+        if AppIdentity.mark(tab.appKind ?? agent) == "AG" { agent = AppIdentity.name("AG") }
         return [agent, workspace]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }

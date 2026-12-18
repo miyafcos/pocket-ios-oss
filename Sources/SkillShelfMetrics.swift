@@ -78,6 +78,7 @@ struct SkillShelfPaintProbe: UIViewRepresentable {
         private var ticks = 0
         private let onPaint:(()->Void)?
         private let destination: Bool
+        private weak var opening: HubOpeningCover?
         init(kind: Kind, cached: Bool,onPaint:(()->Void)? = nil,destination:Bool = false) {
             self.kind = kind; self.cached = cached; self.onPaint = onPaint; self.destination = destination
             super.init(frame: .zero)
@@ -87,12 +88,21 @@ struct SkillShelfPaintProbe: UIViewRepresentable {
         override func didMoveToWindow() {
             super.didMoveToWindow()
             link?.invalidate(); link = nil
-            guard window != nil else { return }
+            opening?.retire(); opening = nil
+            guard let window else { return }
+            if destination, let cover = SkillShelfFastOpening.cover, cover.window === window { opening = cover }
             SkillShelfMetrics.shared.checkpoint("mounted")
             SkillShelfProfile.mounted()
             ticks = 0
             let display = CADisplayLink(target: self, selector: #selector(frameReady))
             link = display; display.add(to: .main, forMode: .common)
+            // Offscreen or zero-sized probes may never receive two visible frames.
+            DispatchQueue.main.asyncAfter(deadline:.now() + 2) { [weak self, weak timer = self.link] in
+                guard let self, let timer, self.link === timer else { return }
+                timer.invalidate(); self.link = nil
+                self.opening?.retire(); self.opening = nil
+                if self.destination, self.window != nil { self.onPaint?() }
+            }
         }
         override func layoutSubviews() {
             let token = SkillShelfProfile.begin("PaintProbeLayout")
@@ -110,7 +120,7 @@ struct SkillShelfPaintProbe: UIViewRepresentable {
             guard ticks >= 2 else { return }
             SkillShelfMetrics.shared.painted(kind: kind, cached: cached)
             SkillShelfArtwork.firstPaintFinished()
-            if destination { SkillShelfFastOpening.destinationPainted() }
+            opening?.retire(); opening = nil
             onPaint?()
             link?.invalidate(); link = nil
         }

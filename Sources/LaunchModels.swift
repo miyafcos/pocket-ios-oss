@@ -10,8 +10,8 @@ struct LaunchAgent: Decodable, Identifiable, Sendable, Equatable {
     var efforts: [String] = []
     /// False for rows with no CLI flag for either half (hermes picks its own).
     var acceptsSpec: Bool = false
-    /// True only for rows that end up with a Claude session id, which is what a
-    /// talk screen opens on.
+    /// True when launch readiness waits for a Claude session ID. Codex and
+    /// Antigravity instead open a talk addressed by the terminal session ID.
     var tracksSession: Bool = false
     var defaultModel: String?
     var defaultEffort: String?
@@ -41,7 +41,7 @@ struct LaunchPresets: Decodable, Sendable {
 /// request rather than a promise: in the workspace on screen the tab joins the
 /// tab strip instead of taking it over. `LaunchResult.activated` says which of
 /// the two happened, and the phone shows that, not the request.
-enum LaunchPlacement: String, CaseIterable, Sendable {
+enum LaunchPlacement: String, CaseIterable, Codable, Sendable {
     case front, behind
 
     var label: String {
@@ -59,7 +59,7 @@ enum LaunchPlacement: String, CaseIterable, Sendable {
     }
 }
 
-struct LaunchRequest: Sendable, Equatable {
+struct LaunchRequest: Codable, Sendable, Equatable {
     var target: String
     var workspaceID: String
     var cwd: String
@@ -67,6 +67,21 @@ struct LaunchRequest: Sendable, Equatable {
     var model: String = ""
     var effort: String = ""
     var placement: LaunchPlacement = .front
+
+    var trimmedLabel: String { label.trimmingCharacters(in: .whitespacesAndNewlines) }
+    static let labelLimit = 40
+    var labelRemaining: Int { Self.labelLimit - trimmedLabel.unicodeScalars.count }
+    var labelHint: String? {
+        if let labelError { return labelError.localizedDescription }
+        return label.isEmpty ? nil : Copy.renameHint(.valid(trimmedLabel), limit: Self.labelLimit)
+    }
+    var labelError: LaunchError? {
+        if labelRemaining < 0 { return .labelTooLong }
+        if trimmedLabel.unicodeScalars.contains(where: { $0.value < 0x20 || (0x7F...0x9F).contains($0.value) }) {
+            return .labelControl
+        }
+        return nil
+    }
 
     /// The body the server accepts, with the empty fields left out rather than
     /// sent as "": the route refuses a spec value it cannot pass through, and an
@@ -79,9 +94,8 @@ struct LaunchRequest: Sendable, Equatable {
             "cwd": cwd,
             "placement": placement.rawValue,
         ]
-        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let labelError { throw labelError }
         if !trimmedLabel.isEmpty {
-            guard (1...40).contains(trimmedLabel.count) else { throw LaunchError.labelTooLong }
             payload["label"] = trimmedLabel
         }
         if agent?.acceptsSpec == true {
@@ -105,7 +119,7 @@ enum LaunchSpec {
     }
 }
 
-struct LaunchResult: Decodable, Sendable, Equatable {
+struct LaunchResult: Codable, Sendable, Equatable {
     var tabId: String
     var sessionId: String
     var target: String?
@@ -123,12 +137,13 @@ struct LaunchStatus: Decodable, Sendable {
 }
 
 enum LaunchError: LocalizedError, Equatable {
-    case incomplete, labelTooLong, specUnusable, response(Int, String), unreachable
+    case incomplete, labelTooLong, labelControl, specUnusable, response(Int, String), unreachable
 
     var errorDescription: String? {
         switch self {
         case .incomplete: "エージェント・ワークスペース・作業フォルダを選んでください。"
-        case .labelTooLong: "ラベルは 40 文字までです。"
+        case .labelTooLong: Copy.renameHint(.tooLong, limit: LaunchRequest.labelLimit)
+        case .labelControl: Copy.renameHint(.control, limit: LaunchRequest.labelLimit)
         case .specUnusable: "モデルと effort は英数字で始めてください。"
         case .response(_, let message): message
         case .unreachable: "サーバーの応答を確認できませんでした。"

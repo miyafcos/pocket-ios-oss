@@ -4,7 +4,51 @@ import os
 /// Immutable 19:58 API bodies; the fixture never addresses a live server.
 enum ActivityStubFixture {
     static let data = Data(#"{"now":1700000000000,"overview":{"workspaces":[]},"lines":{},"activity":{"events":[],"hasMore":false,"generatedAt":"2023-11-14T22:13:20Z"},"talks":{}}"#.utf8)
+    #if DEBUG
+    // Reuse sample titles and previews, with stable timing and both kinds of attention.
+    private static let density = TalkLaunch.evidenceFlag("-PocketStubActivityDensity")
+    private static func densityBodies() -> [String: Data] {
+        let items = [
+            ("教材制作の総監督", ""), ("mycmux の母艦", ""), ("画面の視認性改善", ""),
+            ("ペイン再配置", ""), ("配置の候補", ""),
+            ("認知時間とメモリ", "投稿したら教えてください。"),
+            ("プロジェクトの起動", "段 2 の A・B1・B2 を実行し、確かめました。B3 は調べて計画にしたので、ア〜エから選んでください。"),
+            ("ペインを閉じる処理", "実機Dの結果では、最後のペイン保護、名前変更30ケース、前後比較が成功しています。現在は終了呼び出しの計測を修正した5ケースの順番待ちです。待機中に、元の失敗記録を残したまま受入結果を集計できる形へ整えます。"),
+            ("セッションの階層関係", "HTML を作り直しました。1 枚目に全体図を置き、ワークスペースごとの枠の中に席を箱で並べて、親子の関係は線でつないであります。状態は記号 (● 作業中・○ 応答待ち) で、母艦は太い枠、記録が食い違っている席は橙の枠で示しました。"),
+            ("表示が固まる不具合", "クラウドの結果待ちに使う手順を整えています。"),
+            ("切り離しと戻し", "ビルド4の開始を確認しました。"),
+            ("配置の候補", "検証台本の構文確認を保存しました。"),
+            ("引き継ぎ", "続いて Vitest 全体を実行しています。"),
+            ("問題数設定", "今の状態をまとめます。")
+        ]
+        var tabs: [[String: Any]] = [], lines: [String: Any] = [:]
+        for (i, item) in items.enumerated() {
+            let id = "sample\(i)"
+            let state = i < 5 ? "working" : i < 7 ? "waiting" : "done"
+            let model = i == 5 ? "claude-haiku-5-5" : "claude-opus-5-5"
+            let effort = i < 7 ? "medium" : i == 7 ? "xhigh" : "max"
+            var tab: [String: Any] = ["tabId": id, "claudeSessionId": id, "displayName": item.0,
+                "agentKind": "claude", "uiState": state, "role": i == 4 ? "work" : "talk",
+                "sessionStatus": ["model": model, "effort": effort]]
+            if i == 4 { tab["parentTabId"] = "sample3" }
+            tabs.append(tab)
+            lines[id] = ["text": item.1, "turnEndedAt": now - Double(i) * 60_000]
+        }
+        let events: [[String: Any]] = [
+            ["id": "report", "at": now, "kind": "report", "tabIds": ["sample7"], "text": items[7].1],
+            ["id": "limit", "at": now - 1, "kind": "limit", "tabIds": ["sample3", "sample4"],
+             "rootTabId": "sample3", "text": ""]
+        ]
+        let overview: [String: Any] = ["workspaces": [["id": "sample", "panes": [["tabs": tabs]]]]]
+        let samples: [String: Any] = ["overview": overview, "lines": ["lines": lines],
+                                      "activity": ["events": events, "hasMore": false]]
+        return samples.compactMapValues { try? JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) }
+    }
+    #endif
     static let bodies: [String: Data] = {
+        #if DEBUG
+        if density { return densityBodies() }
+        #endif
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
         return Dictionary(uniqueKeysWithValues: ["overview", "lines", "activity"].compactMap { name in
             guard let value = object[name], let body = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) else { return nil }
@@ -21,6 +65,9 @@ enum ActivityStubFixture {
         return (try? JSONDecoder().decode(Clock.self, from: data))?.now ?? Date().timeIntervalSince1970 * 1000
     }()
     static var cacheDirectory: URL? {
+        #if DEBUG
+        if density { return SituationCache.defaultDirectory?.appendingPathComponent("activity-density", isDirectory: true) }
+        #endif
         let suffix = TalkLaunch.argument("-PocketStubActivityNoCache") == "YES"
             ? "activity-empty-\(ProcessInfo.processInfo.processIdentifier)" : "activity-fixture"
         return SituationCache.defaultDirectory?.appendingPathComponent(suffix, isDirectory: true)

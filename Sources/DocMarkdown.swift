@@ -1,15 +1,25 @@
 import Foundation
 
 enum DocLink: Equatable, Sendable {
-    case web(URL), file(String), heading(String), unsupported
+    case web(URL), file(String, heading:String? = nil), heading(String), unsupported
     static func resolve(_ destination: String, relativeTo path: String) -> DocLink {
-        if destination.hasPrefix("#") { return .heading(String(destination.dropFirst())) }
         if let url = URL(string: destination), ["http", "https"].contains(url.scheme?.lowercased() ?? "") { return .web(url) }
-        if destination.hasPrefix("pocketpath://"), let parts = URLComponents(string: destination),
-           let value = parts.queryItems?.first(where: { $0.name == "path" })?.value { return resolve(value, relativeTo: path) }
-        let decoded = destination.removingPercentEncoding ?? destination
-        if decoded.range(of: #"^[A-Za-z]:[\\/]"#, options: .regularExpression) != nil || decoded.hasPrefix("/") { return .file(decoded) }
-        if URL(string: destination)?.scheme != nil { return .unsupported }
+        // A percent-encoded hash belongs to the filename, not the fragment.
+        let pieces = destination.split(separator:"#",maxSplits:1,omittingEmptySubsequences:false)
+        let raw = String(pieces[0])
+        let fragment = pieces.count == 2 && !pieces[1].isEmpty ? String(pieces[1]) : nil
+        let heading = fragment.map { $0.removingPercentEncoding ?? $0 }
+        if raw.isEmpty { return heading.map { .heading($0) } ?? .unsupported }
+        let decoded:String
+        if raw.hasPrefix("pocketpath://") {
+            guard let parts = URLComponents(string:raw),
+                  let value = parts.queryItems?.first(where:{ $0.name == "path" })?.value, !value.isEmpty else { return .unsupported }
+            decoded = value // URLComponents already decoded the query item.
+        } else { decoded = raw.removingPercentEncoding ?? raw }
+        if decoded.range(of: #"^[A-Za-z]:[\\/]"#, options: .regularExpression) != nil || decoded.hasPrefix("/") { return .file(decoded,heading:heading) }
+        // A colon encoded in a relative filename cannot introduce a scheme.
+        let link = raw.hasPrefix("pocketpath://") ? decoded : raw
+        if URL(string:link)?.scheme != nil { return .unsupported }
         let slash: Character = path.contains("\\") && !path.contains("/") ? "\\" : "/"
         var parts = path.replacingOccurrences(of: "\\", with: "/").components(separatedBy: "/")
         if !parts.isEmpty { parts.removeLast() }
@@ -17,7 +27,7 @@ enum DocLink: Equatable, Sendable {
             if component == ".." { if parts.count > 1 { parts.removeLast() } }
             else if component != "." && !component.isEmpty { parts.append(component) }
         }
-        return .file(parts.joined(separator: String(slash)))
+        return .file(parts.joined(separator: String(slash)),heading:heading)
     }
 }
 struct DocMarkdownBlock: Identifiable, Sendable, Equatable {
@@ -31,6 +41,13 @@ struct DocMarkdownBlock: Identifiable, Sendable, Equatable {
 struct DocMarkdownDocument: Sendable, Equatable {
     var blocks: [DocMarkdownBlock]; var frontMatter: FrontMatterDocument
     var parsedOnMainThread: Bool; var parseMS: Double
+    func headingID(_ name:String)->Int? {
+        blocks.first { block in
+            guard case .heading = block.kind else { return false }
+            let title = String(block.inline.characters)
+            return block.text == name || title == name || title.lowercased().replacingOccurrences(of:" ",with:"-") == name
+        }?.id
+    }
     var headings: [DocMarkdownBlock] { blocks.filter { if case .heading(let level) = $0.kind { return level == 2 || level == 3 }; return false } }
 }
 enum DocMarkdown {
@@ -80,10 +97,17 @@ enum DocMarkdown {
         while i < lines.count {
             let line = lines[i], trimmed = lines[i].trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty { flush(); i += 1; continue }
-            if trimmed.hasPrefix(backticks) || trimmed.hasPrefix("~~~") {
-                flush(); let fence = String(trimmed.prefix(3)), language = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            if let marker = trimmed.first, trimmed.hasPrefix("~~~") ||
+                (trimmed.hasPrefix(backticks) && !trimmed.drop(while:{ $0 == marker }).contains(marker)) {
+                flush()
+                let width = trimmed.prefix { $0 == marker }.count
+                let language = trimmed.dropFirst(width).trimmingCharacters(in:.whitespaces)
                 i += 1; var code: [String] = []
-                while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix(fence) { code.append(lines[i]); i += 1 }
+                while i < lines.count {
+                    let candidate = lines[i].trimmingCharacters(in:.whitespaces)
+                    if candidate.first == marker, candidate.allSatisfy({ $0 == marker }), candidate.count >= width { break }
+                    code.append(lines[i]); i += 1
+                }
                 add(.code(language: language), code.joined(separator: "\n")); if i < lines.count { i += 1 }; continue
             }
             if let match = heading.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),

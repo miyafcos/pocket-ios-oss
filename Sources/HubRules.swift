@@ -1,13 +1,15 @@
 import Foundation
 
 enum HubFilter: String, CaseIterable, Identifiable {
-    case all, recent, knowledge, log, favorite
+    case all, recent, listen, knowledge, log, favorite
     var id: String { rawValue }
-    // index.html chips 120-124.
+    // index.html chips 120-124. listen is iOS only (2026-12-06): the NotebookLM
+    // audio and video explainer pages the PC puts in reports/_音声解説.
     var title: String {
         switch self {
         case .all: "全部"
         case .recent: "最近30日"
+        case .listen: "聞く・見る"
         case .knowledge: "ナレッジ"
         case .log: "ログ"
         case .favorite: "お気に入り"
@@ -132,6 +134,12 @@ enum HubRules {
     static func isFavorite(_ item: HubItem, prefs: HubPrefs) -> Bool {
         item.f || prefs.fav.contains(item.i)
     }
+    // An audio (🎧) or video (🎬) explainer page. The PC writes them to
+    // reports/_音声解説, which the hub reports as the item's source folder.
+    static let listenSource = "_音声解説"
+    static func isListen(_ item: HubItem) -> Bool {
+        item.s == listenSource || item.t.hasPrefix("🎧") || item.t.hasPrefix("🎬")
+    }
     // app.js matchesFilter 207-234 (hidden branch is tested, never exposed as UI).
     static func matchesFilter(_ item: HubItem, filter: String, now: Date, prefs: HubPrefs) -> Bool {
         let hidden = prefs.hidden.contains(item.i)
@@ -141,6 +149,7 @@ enum HubRules {
         if item.r == "disposable" { return false }
         switch filter {
         case "recent": return isRecent(item, now: now)
+        case "listen": return isListen(item)
         case "knowledge", "log": return item.r == filter
         case "favorite": return isFavorite(item, prefs: prefs)
         default: return false

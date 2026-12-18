@@ -183,7 +183,7 @@ struct PCTabView: View {
     private var macRow: some View {
         let badge = PCStatusRules.mac(status.macResult, lastRead: status.macLastRead, now: clock)
         let value = status.macDisplay
-        let stale = status.macResult.usesPastSnapshot
+        let stale = status.macSeatsStale
         let summary = macSummary(value)
         let pressure = PCStatusRules.pressure(value?.mac)
         let peer = PCStatusRules.showsPeer(relay: status.macResult, peer: status.peerResult) ? PCStatusRules.peer(status.peerValue, now: clock) : nil
@@ -232,7 +232,7 @@ struct PCTabView: View {
     }
 
     private var macSeatsSection: some View {
-        let stale = status.macResult.usesPastSnapshot
+        let stale = status.macSeatsStale
         return Section {
             if status.macResult == .loading {
                 Text("読み込んでいます").font(.footnote).foregroundStyle(.secondary)
@@ -241,7 +241,7 @@ struct PCTabView: View {
             } else if status.macResult == .seatsUnavailable {
                 Text(PCStatusCopy.seatsUnavailable).font(.footnote).foregroundStyle(.secondary)
             } else if let payload = status.macDisplay {
-                ForEach(PCStatusRules.errorMessages(payload.errors), id: \.self) { message in
+                ForEach(PCStatusRules.macErrors(payload), id: \.self) { message in
                     Text(message).font(.footnote).foregroundStyle(.secondary)
                 }
                 if let notice = PCStatusRules.macSeatsNotice(payload) {
@@ -267,6 +267,7 @@ struct PCTabView: View {
         let badge = PCStatusRules.seat(seat, payload: payload, snapshotAt: status.macAt, stale: stale, now: clock)
         let name = PCStatusRules.seatName(seat)
         let detail = PCStatusRules.seatDetail(seat)
+        let observed = stale ? PCStatusRules.staleNotice(status.macAt, now: clock) : nil
         return VStack(alignment: .leading, spacing: 5) {
             if textSize.isAccessibilitySize {
                 Text(name).font(.headline)
@@ -284,7 +285,7 @@ struct PCTabView: View {
         }.foregroundStyle(stale ? Color.secondary : Color.primary).opacity(stale ? 0.55 : 1)
             .padding(.vertical, 3)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel([name, badge.text, detail?.text].compactMap { $0 }.joined(separator: "、"))
+            .accessibilityLabel([name, badge.text, observed, detail?.text].compactMap { $0 }.joined(separator: "、"))
             .accessibilityIdentifier(PCStatusRules.seatIdentifier(seat, index: index))
     }
 

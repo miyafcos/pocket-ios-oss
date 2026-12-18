@@ -30,6 +30,8 @@ struct PocketHome: View {
         .safeAreaInset(edge: .top, spacing: 0) { ConnectionBanner(store: store) }
         .winConnectionBand()
         .modifier(SeatRoleErrorToast(store: store, bottomPadding: 65))
+        .modifier(SeatClosePresentation(store: store, source: .activity, bottomPadding: 65,
+                                        isVisible: !covered, allowsConfirmation: selected == .activity))
     }
 }
 
@@ -102,6 +104,58 @@ private struct ActivityHeading: View {
             Text(title).fontWeight(.semibold)
             Text("\(count)").foregroundStyle(.secondary)
         }.font(.subheadline).textCase(nil).accessibilityAddTraits(.isHeader)
+            .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 4, trailing: 12))
+    }
+}
+
+private struct ActivityRowLabel: View {
+    let seat: ConversationSeat?
+    let name: String
+    let time: String
+    let status: Text
+    let preview: String
+    var previewLimit: Int? = nil
+    var parent: String? = nil
+    var action: String? = nil
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            if let parent {
+                Label(parent, systemImage: "arrow.turn.down.right")
+                    .font(.caption2).foregroundStyle(.secondary).labelStyle(.titleAndIcon)
+                    .lineLimit(typeSize.isAccessibilitySize ? nil : 1).fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 28 + 8)
+            }
+            HStack(alignment: .top, spacing: 8) {
+                Group {
+                    if let seat { SeatAvatar(seat: seat, size: parent == nil ? 28 : 22) }
+                    else { Image(systemName: "bubble.left").frame(width: 28, height: 28) }
+                }.activityRowPart("avatar").frame(width: 28, alignment: .trailing)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(alignment: .firstTextBaseline, spacing: 0) {
+                        Text(name).font(.subheadline.weight(.semibold))
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : 1).fixedSize(horizontal: false, vertical: true)
+                            .activityRowPart("name")
+                        Spacer(minLength: 4)
+                        Text(time).font(.caption2).foregroundStyle(.secondary).fixedSize()
+                            .activityRowPart("time")
+                    }
+                    if let seat { AppIdentityLine(tab: seat.tab, activityStatus: status) }
+                    else { status.activityRowPart("status") }
+                    if !preview.isEmpty {
+                        Text(SessionPreview.mask(preview)).font(.footnote).foregroundStyle(.secondary)
+                            .lineLimit(previewLimit).fixedSize(horizontal: false, vertical: true)
+                            .activityRowPart("body")
+                    }
+                    if let action {
+                        Text(action).font(.footnote.weight(.semibold)).foregroundStyle(Color("Accent"))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }.padding(.vertical, 5).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle()).accessibilityHidden(true)
     }
 }
 
@@ -121,6 +175,42 @@ private struct ActivitySkeleton: View {
     }
 }
 
+struct ActivityEventSelection {
+    struct Choice: Identifiable {
+        let seat: ConversationSeat
+        let title: String
+        var id: String { seat.id }
+    }
+    var choices: [Choice] = []
+    var unavailable = false
+
+    mutating func select(_ event: ActivityEvent, in snapshot: ConversationSnapshot,
+                         chooseMember: Bool = false) -> ConversationSeat? {
+        let seats = event.tabIds.compactMap { snapshot.eventDestination($0) == nil ? nil : snapshot.byTab[$0] }
+        choices = []
+        unavailable = seats.isEmpty
+        guard seats.count > 1 else { return seats.first }
+        if !chooseMember, let talk = snapshot.limitTalk(event) { return talk }
+        let names = Dictionary(grouping: seats, by: \.name)
+        choices = seats.enumerated().map { index, seat in
+            guard let same = names[seat.name], same.count > 1 else { return Choice(seat: seat, title: seat.name) }
+            let workspace = seat.entry.workspaceName
+            let duplicate = same.contains { $0.id != seat.id && $0.entry.workspaceName == workspace }
+            let detail = duplicate ? "\(workspace)・\(index + 1)" : workspace
+            return Choice(seat: seat, title: "\(seat.name)（\(detail)）")
+        }
+        return nil
+    }
+    mutating func resolve(_ choice: Choice, in snapshot: ConversationSnapshot) -> ConversationSeat? {
+        guard let id = choice.seat.tab.tabId, let current = snapshot.byTab[id],
+              let destination = snapshot.eventDestination(id), destination == Destination.tab(choice.seat.tab) else {
+            unavailable = true
+            return nil
+        }
+        return current
+    }
+}
+
 struct ActivityView: View {
     @Bindable var store: PocketStore
     let navigate: (Destination) -> Void
@@ -128,6 +218,9 @@ struct ActivityView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var clock = Date()
     @State private var contentVisible = false
+    @State private var selection = ActivityEventSelection()
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private let rowInsets = EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
 
     var body: some View {
         let snapshot = store.conversationSnapshot(at: clock)
@@ -157,7 +250,23 @@ struct ActivityView: View {
                 }
             }
             .listStyle(.insetGrouped).contentMargins(.top, 0, for: .scrollContent)
+            .listSectionSpacing(8)
+            .environment(\.defaultMinListHeaderHeight, 0)
+            .environment(\.defaultMinListRowHeight, 44)
             .accessibilityIdentifier("activity.list")
+            .onChange(of: store.base) { _, _ in selection = ActivityEventSelection() }
+            .confirmationDialog("開く席を選ぶ", isPresented: Binding(
+                get: { !selection.choices.isEmpty }, set: { if !$0 { selection.choices = [] } }
+            ), titleVisibility: .visible) {
+                ForEach(selection.choices) { choice in
+                    Button(choice.title) {
+                        if let current = selection.resolve(choice, in: store.conversationSnapshot()) { open(current) }
+                    }
+                }
+            }
+            .alert("この席はすでに終了しています", isPresented: $selection.unavailable) {
+                Button("閉じる", role: .cancel) {}
+            }
             .overlay(alignment: .bottomTrailing) {
                 if PocketMetrics.measuring {
                     Text(PocketMetrics.activityOverlay()).font(.system(size: 8))
@@ -198,24 +307,30 @@ struct ActivityView: View {
         }
     }
     private func movingSection(_ snapshot: ConversationSnapshot) -> some View {
-        Section {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 6)], alignment: .leading, spacing: 6) {
+        let large = typeSize.isAccessibilitySize
+        let column = large ? GridItem(.flexible()) : GridItem(.adaptive(minimum: 150), spacing: 4)
+        return Section {
+            LazyVGrid(columns: [column], alignment: .leading, spacing: 3) {
                 ForEach(snapshot.ordered(.moving)) { seat in
                     Button { open(seat) } label: {
                         HStack(spacing: 5) {
                             Circle().fill(.green).frame(width: 7, height: 7)
-                            Text(seat.name).lineLimit(1)
+                            Text(seat.name).lineLimit(large ? nil : 1).fixedSize(horizontal: false, vertical: true)
                             let count = snapshot.workingChildren(seat).count
                             if count > 0 { Text("子 \(count)").fixedSize() }
                         }.font(.caption).foregroundStyle(.primary).padding(.horizontal, 8).padding(.vertical, 7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                            .accessibilityHidden(true)
+                            .frame(maxWidth: .infinity, minHeight: large ? 44 : nil, alignment: .leading)
+                            .background {
+                                let fill = Color(uiColor: .secondarySystemGroupedBackground)
+                                if large { RoundedRectangle(cornerRadius: 22).fill(fill) }
+                                else { Capsule().fill(fill) }
+                            }
+                            .contentShape(Rectangle()).accessibilityHidden(true)
                     }.buttonStyle(.plain)
                         .accessibilityLabel(movingLabel(snapshot, seat))
                         .accessibilityIdentifier("activity.moving.\(seat.id)")
                 }
-            }.listRowInsets(EdgeInsets(top: 0, leading: 14, bottom: 4, trailing: 14))
+            }.listRowInsets(rowInsets)
                 .listRowBackground(Color.clear).listRowSeparator(.hidden)
                 .onAppear { markContent(!snapshot.movingTalks.isEmpty) }
         } header: { ActivityHeading(title: "いま動いている", count: snapshot.movingTalks.count) }
@@ -224,33 +339,30 @@ struct ActivityView: View {
 
     private func attentionSection(_ snapshot: ConversationSnapshot) -> some View {
         Section {
-            ForEach(snapshot.attention) { seat in
+            ForEach(snapshot.actionSeats) { seat in
                 Button { open(seat) } label: {
-                    HStack(alignment: .top, spacing: 10) {
-                        SeatAvatar(seat: seat, size: 34)
-                            .activityRowPart("avatar")
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(seat.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                    .activityRowPart("name")
-                                Spacer(minLength: 4)
-                                Text(ActivityTime.timestamp(seat.endedAt, now: snapshot.now)).font(.caption2).foregroundStyle(.secondary)
-                                    .activityRowPart("time")
-                            }
-                            AppIdentityLine(tab: seat.tab)
-                            Text(SessionPreview.mask(seat.question)).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }.padding(.vertical, 3).frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle()).accessibilityHidden(true)
+                    ActivityRowLabel(seat: seat, name: seat.name,
+                        time: ActivityTime.timestamp(seat.endedAt, now: snapshot.now),
+                        status: Text(seat.attentionLabel).font(.caption.weight(.semibold))
+                            .foregroundStyle(seat.needsAttention ? Color.orange : Color.secondary),
+                        preview: seat.question)
                 }.buttonStyle(.plain)
                     .accessibilityLabel(attentionLabel(snapshot, seat))
+                    .listRowInsets(rowInsets)
                     .listRowBackground(Color(uiColor: .secondarySystemGroupedBackground))
-                    .overlay(alignment: .leading) { Rectangle().fill(.orange).frame(width: 2).padding(.leading, -12) }
                     .accessibilityIdentifier("activity.attention.\(seat.id)")
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        if SeatCloseTarget(seat) != nil {
+                            Button { store.requestSeatClose(seat, source: .activity) } label: {
+                                Label("閉じる", systemImage: "xmark")
+                            }.tint(.red).accessibilityIdentifier("seat.close.\(seat.id)")
+                        }
+                    }
+                    .contextMenu { SeatCloseMenuItem(store: store, seat: seat, source: .activity) }
                     .activityRowGeometry()
                     .onAppear { markContent(true) }
             }
-        } header: { ActivityHeading(title: "要対応", count: snapshot.attention.count) }
+        } header: { ActivityHeading(title: "要対応", count: snapshot.actionSeats.count) }
     }
 
     private func eventsSection(_ snapshot: ConversationSnapshot, events: [ActivityEvent]) -> some View {
@@ -261,21 +373,29 @@ struct ActivityView: View {
             } else {
                 ForEach(events) { event in
                     if event.kind == "limit" {
-                        VStack(alignment: .trailing, spacing: 5) {
-                            eventButton(snapshot, event)
-                            Button(action: showAccounts) {
-                                Text("アカウント").frame(minHeight: 45).contentShape(Rectangle())
-                            }
-                                .font(.footnote).buttonStyle(.plain)
-                                .foregroundStyle(Color("Accent"))
-                                .accessibilityIdentifier("activity.event.\(event.id).accounts")
+                        let talk = snapshot.limitTalk(event)
+                        VStack(alignment: .trailing, spacing: 0) {
+                            eventButton(snapshot, event, talk: talk)
+                            HStack {
+                                if talk != nil {
+                                    Button { openEvent(event) } label: {
+                                        Text("開く席を選ぶ").frame(minHeight: 45).contentShape(Rectangle())
+                                    }.accessibilityIdentifier("activity.event.\(event.id).choose")
+                                    Spacer(minLength: 8)
+                                }
+                                Button(action: showAccounts) {
+                                    Text("アカウント").frame(minHeight: 45).contentShape(Rectangle())
+                                }.accessibilityIdentifier("activity.event.\(event.id).accounts")
+                            }.font(.footnote).buttonStyle(.plain).foregroundStyle(Color("Accent"))
                         }
                         .id(event.id)
+                        .listRowInsets(rowInsets)
                         .listRowBackground(Color(uiColor: .secondarySystemGroupedBackground))
                         .onAppear { eventAppeared(event, events: events) }
                     } else {
                         eventButton(snapshot, event)
                             .id(event.id)
+                            .listRowInsets(rowInsets)
                             .listRowBackground(Color(uiColor: .secondarySystemGroupedBackground))
                             .onAppear { eventAppeared(event, events: events) }
                     }
@@ -284,46 +404,54 @@ struct ActivityView: View {
                     Color.clear.frame(height: 1).accessibilityHidden(true)
                         .task(id: store.activity.events.last?.id) { await store.loadOlderActivity() }
                 }
-                if store.activityLoadingMore { Text("さらに前の出来事を読み込んでいます").font(.footnote).foregroundStyle(.secondary) }
+                if store.activityLoadingMore {
+                    Text("さらに前の出来事を読み込んでいます").font(.footnote).foregroundStyle(.secondary)
+                } else if store.activity.hasMore {
+                    Button("さらに前の会話を見る") { Task { await store.loadOlderActivity() } }
+                        .accessibilityIdentifier("activity.older")
+                }
                 if let error = store.activityError { Text(error).font(.footnote).foregroundStyle(.secondary) }
             }
         } header: { ActivityHeading(title: "直近の出来事", count: events.count) }
     }
 
-    private func eventButton(_ snapshot: ConversationSnapshot, _ event: ActivityEvent) -> some View {
-        Button {
-            guard let id = event.tabIds.first else { return }
-            if let seat = snapshot.byTab[id] { open(seat) }
-            else if Destination.validID(id) { TalkOpen.tapped(); navigate(.talk(id)) }
+    private func openEvent(_ event: ActivityEvent, talk: ConversationSeat? = nil) {
+        let current = store.conversationSnapshot()
+        guard let seat = selection.select(event, in: current, chooseMember: talk == nil) else { return }
+        // Never redirect a named action to a different seat after a refresh.
+        if let talk, seat.id != talk.id || Destination.tab(seat.tab) != Destination.tab(talk.tab) {
+            selection.unavailable = true
+            return
+        }
+        open(seat)
+    }
+
+    private func eventButton(_ snapshot: ConversationSnapshot, _ event: ActivityEvent,
+                             talk: ConversationSeat? = nil) -> some View {
+        let available = event.tabIds.filter { snapshot.eventDestination($0) != nil }
+        let action = talk.map { "「\($0.name)」を開く" }
+        return Button {
+            openEvent(event, talk: talk)
         } label: {
-            HStack(alignment: .top, spacing: 10) {
-                Group {
-                    if let seat = event.tabIds.first.flatMap({ snapshot.byTab[$0] }) {
-                        SeatAvatar(seat: seat, size: 34)
-                    } else { Image(systemName: "bubble.left").frame(width: 34, height: 34) }
-                }.activityRowPart("avatar")
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(snapshot.eventName(event)).font(.subheadline.weight(.semibold)).lineLimit(1)
-                            .activityRowPart("name")
-                        Spacer(minLength: 4)
-                        Text(ActivityTime.timestamp(event.at, now: snapshot.now)).font(.caption2).foregroundStyle(.secondary)
-                            .activityRowPart("time")
-                    }
-                    if let seat = event.tabIds.first.flatMap({ snapshot.byTab[$0] }) {
-                        AppIdentityLine(tab: seat.tab)
-                    }
-                    Text(event.kindLabel).font(.caption2.weight(.semibold))
-                        .foregroundStyle(event.kind == "start" ? .green : event.kind == "limit" || event.kind == "question" ? .orange : .secondary)
-                    if !event.text.isEmpty {
-                        Text(SessionPreview.mask(event.text)).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                }
-            }.padding(.vertical, 3).frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle()).accessibilityHidden(true)
+            let parent = snapshot.eventParent(event)
+            let seat = snapshot.singleEventSeat(event)
+            ActivityRowLabel(seat: seat, name: parent == nil ? snapshot.eventName(event) : seat?.name ?? "",
+                time: ActivityTime.timestamp(event.at, now: snapshot.now),
+                status: Text(event.kindLabel).font(.caption2.weight(.semibold))
+                    .foregroundStyle(event.kind == "start" ? Color.green : event.kind == "limit" || event.kind == "question" ? .orange : .secondary),
+                preview: event.text, previewLimit: 2, parent: parent?.name, action: action)
         }.buttonStyle(.plain)
-            .accessibilityLabel(eventLabel(snapshot, event))
+            .disabled(available.isEmpty)
+            .accessibilityLabel((action.map { $0 + "、" } ?? "") + eventLabel(snapshot, event))
+            .accessibilityHint(available.isEmpty ? "この席は開けません" : "")
             .accessibilityIdentifier("activity.event.\(event.id)")
+            // A group can shrink under the same event ID. Recreate its menu when the members change.
+            .id(event.tabIds)
+            .contextMenu {
+                if let seat = snapshot.singleEventSeat(event) {
+                    SeatCloseMenuItem(store: store, seat: seat, source: .activity)
+                }
+            }
             .activityRowGeometry()
     }
     private func eventAppeared(_ event: ActivityEvent, events: [ActivityEvent]) {
@@ -333,18 +461,18 @@ struct ActivityView: View {
 
     private func movingLabel(_ snapshot: ConversationSnapshot, _ seat: ConversationSeat) -> String {
         ["作業中", seat.name, AppIdentity.name(SessionPreview.agentMark(seat.tab)),
-         AppIdentity.metadata(seat.tab.sessionStatus), countLabel(snapshot, seat)].filter { !$0.isEmpty }.joined(separator: "、")
+         AppIdentity.metadata(for: seat.tab), countLabel(snapshot, seat)].filter { !$0.isEmpty }.joined(separator: "、")
     }
     private func attentionLabel(_ snapshot: ConversationSnapshot, _ seat: ConversationSeat) -> String {
-        [seat.name, AppIdentity.name(SessionPreview.agentMark(seat.tab)), AppIdentity.metadata(seat.tab.sessionStatus),
-         "返事待ち", ActivityTime.timestamp(seat.endedAt, now: snapshot.now), SessionPreview.mask(seat.question)]
+        [seat.name, AppIdentity.name(SessionPreview.agentMark(seat.tab)), AppIdentity.metadata(for: seat.tab),
+         seat.attentionLabel, ActivityTime.timestamp(seat.endedAt, now: snapshot.now), SessionPreview.mask(seat.question)]
             .filter { !$0.isEmpty }.joined(separator: "、")
     }
     private func eventLabel(_ snapshot: ConversationSnapshot, _ event: ActivityEvent) -> String {
-        let seat = event.tabIds.first.flatMap { snapshot.byTab[$0] }
+        let seat = snapshot.singleEventSeat(event)
         return [ActivityTime.timestamp(event.at, now: snapshot.now), snapshot.eventName(event),
                 seat.map { AppIdentity.name(SessionPreview.agentMark($0.tab)) } ?? "",
-                AppIdentity.metadata(seat?.tab.sessionStatus), event.kindLabel, SessionPreview.mask(event.text)]
+                AppIdentity.metadata(for: seat?.tab), event.kindLabel, SessionPreview.mask(event.text)]
             .filter { !$0.isEmpty }.joined(separator: "、")
     }
     private func countLabel(_ snapshot: ConversationSnapshot, _ seat: ConversationSeat) -> String {
@@ -358,7 +486,30 @@ struct ActivityView: View {
     }
     private func open(_ seat: ConversationSeat) {
         guard let destination = Destination.tab(seat.tab) else { return }
-        TalkOpen.tapped(); store.situation.markSeen(seat.entry); navigate(destination)
+        let tappedAt = PocketMetrics.now
+        // The seat counts as seen only if the push really happened, so a
+        // delayed push that is dropped (machine switched, path changed) leaves
+        // it unseen. `navigate` appends synchronously, so the path shows it.
+        func push() {
+            let depth = store.navigationPath.count
+            navigate(destination)
+            guard store.navigationPath.count == depth + 1, store.navigationPath.last == destination else { return }
+            store.situation.markSeen(seat.entry)
+        }
+        guard case .talk = destination else {
+            push()
+            return
+        }
+        let base = store.base
+        let path = store.navigationPath
+        // Let the row's touch reach a display turn before starting the
+        // native push. Keep measuring from the original tap.
+        Task { @MainActor in
+            await TalkDisplayTurn.wait()
+            guard store.base == base, store.navigationPath == path else { return }
+            TalkOpen.tapped(at: tappedAt)
+            push()
+        }
     }
 }
 
@@ -464,6 +615,7 @@ struct ConversationsView: View {
         .safeAreaInset(edge: .top, spacing: 0) { ConnectionBanner(store: store) }
         .winConnectionBand()
         .modifier(SeatRoleErrorToast(store: store, bottomPadding: 12))
+        .modifier(SeatClosePresentation(store: store, source: .search))
     }
     private func reveal(_ proxy: ScrollViewProxy, snapshot: ConversationSnapshot) {
         guard let id = revealedTabID, let seat = snapshot.byTab[id], seat.role == .talk else { return }
@@ -481,20 +633,30 @@ private struct ConversationRow: View {
     let seat: ConversationSeat
     let snapshot: ConversationSnapshot
     let navigate: (Destination) -> Void
+    var closeSource: SeatCloseSource = .search
+    private var waitingToSend: String? {
+        guard case .talk(let id)? = Destination.tab(seat.tab),
+              let room = LaunchTalks.shared.room(sessionID: id, base: store.base),
+              room.record.result?.tabId == seat.tab.tabId, room.waitingFollowUpCount > 0 else { return nil }
+        return room.recoveryStatus
+    }
     private var unseen: Bool { store.situation.unseen(seat.entry, group: seat.working ? .working : .awake) }
     private var spokenLabel: String {
         let status = seat.working ? "作業中 " + ActivityTime.elapsed(from: seat.startedAt, now: snapshot.now)
-            : seat.needsAttention ? "返事待ち " + SessionPreview.mask(seat.question)
+            : seat.needsAction ? seat.attentionLabel + " " + SessionPreview.mask(seat.question)
             : SessionPreview.text(tab: seat.tab, lines: store.lines, workspace: seat.entry.workspaceName)
         let mark = SessionPreview.agentMark(seat.tab)
         let agent = AppIdentity.name(mark)
-        var parts = [agent, AppIdentity.metadata(seat.tab.sessionStatus), seat.name, ActivityTime.timestamp(seat.lastAt, now: snapshot.now), status]
+        var parts = [agent, AppIdentity.metadata(for: seat.tab), seat.name, ActivityTime.timestamp(seat.lastAt, now: snapshot.now), status]
         if seat.working { parts.append(SessionPreview.text(tab: seat.tab, lines: store.lines, workspace: seat.entry.workspaceName)) }
         if !seat.childIDs.isEmpty {
             let children = snapshot.workingChildren(seat)
             parts.append("子 \(seat.childIDs.count) 席、作業中 \(children.count)")
+            let waiting = snapshot.attentionChildren(seat).count
+            if waiting > 0 { parts.append("返事待ち \(waiting)") }
             if let longest = children.compactMap(\.startedAt).min() { parts.append("最長 " + ActivityTime.elapsed(from: longest, now: snapshot.now)) }
         }
+        if let waitingToSend { parts.append(waitingToSend) }
         if store.situation.isPinned(seat.id) { parts.append("上に固定") }
         if unseen { parts.append("未読") }
         return parts.filter { !$0.isEmpty }.joined(separator: "、")
@@ -514,14 +676,17 @@ private struct ConversationRow: View {
                         Text(ActivityTime.timestamp(seat.lastAt, now: snapshot.now)).font(.caption).foregroundStyle(.secondary)
                     }
                     AppIdentityLine(tab: seat.tab)
+                    if let waitingToSend {
+                        Text(waitingToSend).font(.caption).foregroundStyle(.secondary)
+                    }
                     if seat.working {
                         Text("作業中… \(ActivityTime.elapsed(from: seat.startedAt, now: snapshot.now))")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
                         Text(SessionPreview.text(tab: seat.tab, lines: store.lines, workspace: seat.entry.workspaceName))
                             .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                    } else if seat.needsAttention {
+                    } else if seat.needsAction {
                         HStack(alignment: .top, spacing: 5) {
-                            Text("返事待ち").font(.caption2.weight(.semibold)).foregroundStyle(.orange)
+                            Text(seat.attentionLabel).font(.caption2.weight(.semibold)).foregroundStyle(.orange)
                                 .padding(.horizontal, 5).padding(.vertical, 2)
                                 .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
                                 .fixedSize()
@@ -535,7 +700,9 @@ private struct ConversationRow: View {
                     if !seat.childIDs.isEmpty {
                         let children = snapshot.workingChildren(seat)
                         let longest = children.compactMap(\.startedAt).min()
+                        let waiting = snapshot.attentionChildren(seat).count
                         Text("子 \(seat.childIDs.count) 席 · 作業中 \(children.count)" +
+                             (waiting > 0 ? " · 返事待ち \(waiting)" : "") +
                              (children.isEmpty ? "" : " · 最長 \(ActivityTime.elapsed(from: longest, now: snapshot.now))"))
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
@@ -548,7 +715,12 @@ private struct ConversationRow: View {
             }.padding(.vertical, 3).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()).accessibilityHidden(true)
         }.buttonStyle(.plain).accessibilityLabel(spokenLabel)
             .accessibilityHint("会話を開く").accessibilityIdentifier("situation.row.\(seat.id)")
-            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            .swipeActions(edge: .trailing, allowsFullSwipe: SeatCloseTarget(seat) != nil) {
+                if SeatCloseTarget(seat) != nil {
+                    Button { store.requestSeatClose(seat, source: closeSource) } label: {
+                        Label("閉じる", systemImage: "xmark")
+                    }.tint(.red).accessibilityIdentifier("seat.close.\(seat.id)")
+                }
                 Button { store.situation.togglePin(seat.id) } label: {
                     Label(store.situation.isPinned(seat.id) ? "ピンを外す" : "上に固定", systemImage: "pin")
                 }.tint(Color("Accent"))
@@ -565,6 +737,7 @@ private struct ConversationRow: View {
                 Button(seat.role == .talk ? "裏へ" : "会話へ", systemImage: "archivebox") {
                     store.moveSeat(seat.tab, to: seat.role == .talk ? .work : .talk)
                 }
+                SeatCloseMenuItem(store: store, seat: seat, source: closeSource, separated: true)
             }
     }
 }
@@ -580,7 +753,7 @@ struct BackgroundSeatsView: View {
                 ForEach(groups.keys.sorted(), id: \.self) { root in
                     Section {
                         ForEach(groups[root] ?? []) { seat in
-                            ConversationRow(store: store, seat: seat, snapshot: snapshot, navigate: navigate)
+                            ConversationRow(store: store, seat: seat, snapshot: snapshot, navigate: navigate, closeSource: .background)
                         }
                     } header: { Text(snapshot.byTab[root]?.name ?? "独立した席") }
                 }
@@ -589,6 +762,7 @@ struct BackgroundSeatsView: View {
                 .onScrollPhaseChange { _, phase in store.setListInteracting(phase != .idle, at: context.date) }
                 .onDisappear { store.setListInteracting(false) }.winConnectionBand()
         }
+        .modifier(SeatClosePresentation(store: store, source: .background))
     }
 }
 
@@ -607,7 +781,9 @@ struct ConversationTalkHeader: View {
                             .accessibilityIdentifier("talk.activity.working")
                     }
                     if !seat.childIDs.isEmpty {
-                        Text("子の席 \(seat.childIDs.count) · 作業中 \(snapshot.workingChildren(seat).count)")
+                        let waiting = snapshot.attentionChildren(seat).count
+                        Text("子の席 \(seat.childIDs.count) · 作業中 \(snapshot.workingChildren(seat).count)" +
+                             (waiting > 0 ? " · 返事待ち \(waiting)" : ""))
                             .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("talk.activity.children.count")
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 7) {
@@ -621,14 +797,12 @@ struct ConversationTalkHeader: View {
                                             Text(child.name).lineLimit(1).frame(maxWidth: 150)
                                             Text(child.working
                                                  ? ActivityTime.elapsed(from: child.startedAt, now: snapshot.now)
-                                                 : ActivityTime.ago(from: child.endedAt, now: snapshot.now))
+                                                 : DrawerSeatState.label(child))
                                                 .foregroundStyle(child.working ? .green : .secondary)
                                         }.font(.caption).padding(.horizontal, 9).padding(.vertical, 7)
                                             .background(.quaternary, in: Capsule()).accessibilityHidden(true)
                                     }.buttonStyle(.plain)
-                                        .accessibilityLabel(child.name + "、" + (child.working
-                                            ? "作業中 " + ActivityTime.elapsed(from: child.startedAt, now: snapshot.now)
-                                            : ActivityTime.ago(from: child.endedAt, now: snapshot.now)))
+                                        .accessibilityLabel(child.name + "、" + DrawerSeatState.label(child))
                                         .accessibilityIdentifier("talk.activity.child.\(child.id)")
                                 }
                             }

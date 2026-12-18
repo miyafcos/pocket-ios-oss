@@ -10,25 +10,22 @@ enum TalkAttachment {
     static let quality: CGFloat = 0.85
     static let maxBytes = 4 * 1024 * 1024
 
+    static func reducedSize(_ size: CGSize) -> CGSize? {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+        let scale = min(1, maxDimension / max(size.width, size.height))
+        return CGSize(width: max(1, (size.width * scale).rounded()), height: max(1, (size.height * scale).rounded()))
+    }
+
     /// JPEG data no wider or taller than `maxDimension`, or nil when even the
     /// reduced picture is over the byte limit.
     static func jpeg(_ image: UIImage) -> Data? {
-        let longest = max(image.size.width, image.size.height)
+        guard let size = reducedSize(image.size) else { return nil }
         let scaled: UIImage
-        if longest > maxDimension, longest > 0 {
-            let scale = maxDimension / longest
-            let size = CGSize(width: (image.size.width * scale).rounded(), height: (image.size.height * scale).rounded())
+        if size != image.size || image.scale != 1 {
             let format = UIGraphicsImageRendererFormat.default()
-            format.scale = 1 // pixels, not points: the picker's image already carries the photo's own scale
+            format.scale = 1 // pixels, not points: the picker image carries its own scale
             scaled = UIGraphicsImageRenderer(size: size, format: format).image { _ in
                 image.draw(in: CGRect(origin: .zero, size: size))
-            }
-        } else if image.scale != 1 {
-            // A 1x re-render so the JPEG's pixel count is the point size, as for a scaled photo.
-            let format = UIGraphicsImageRendererFormat.default()
-            format.scale = 1
-            scaled = UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
-                image.draw(in: CGRect(origin: .zero, size: image.size))
             }
         } else {
             scaled = image

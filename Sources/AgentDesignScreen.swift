@@ -93,7 +93,15 @@ struct AgentDesignScreen: View {
             if let state = model.envelope?.state, let text = AgentDesignCopy.state(state) {
                 Section { Text(text).foregroundStyle(state == "broken" ? Color.orange : Color.secondary).accessibilityIdentifier("agentdesign.state") }
             }
-            if let error = model.error { Section { Text(error).foregroundStyle(.orange).accessibilityIdentifier("agentdesign.error") } }
+            if let error = model.error {
+                Section {
+                    Text(error).foregroundStyle(.orange).accessibilityIdentifier("agentdesign.error")
+                    if model.envelope == nil {
+                        Button("目録を再取得") { Task { await model.reload() } }
+                            .disabled(model.loading).accessibilityIdentifier("agentdesign.retry")
+                    }
+                }
+            }
             if let text = model.refreshState.message {
                 Section { Text(text).font(.subheadline).accessibilityIdentifier("agentdesign.refresh.status") }
             }
@@ -113,7 +121,7 @@ struct AgentDesignScreen: View {
                 case .compare: compare(catalog)
                 case .inspection: inspection(catalog)
                 }
-            } else if model.envelope == nil && model.error == nil {
+            } else if model.showsCatalogSkeleton {
                 Section {
                     VStack(alignment:.leading,spacing:12) {
                         ProgressView("目録を読んでいます")

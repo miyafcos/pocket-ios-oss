@@ -29,7 +29,8 @@ struct HermesRoom: Decodable, Identifiable, Sendable, Equatable, Hashable {
     /// What the list shows. Hermes's title wins the moment it exists; before that,
     /// the words the conversation started with; before that, a plain fallback.
     var displayTitle: String {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Slack's markup, read: a title made from a message can carry a link or a mention.
+        let trimmed = HermesSlackText.plain(title).trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
         if let pendingTitle, !pendingTitle.isEmpty { return pendingTitle }
         return isRoot ? "ハーネス" : "名前のないスレッド"
@@ -48,6 +49,139 @@ struct HermesRoom: Decodable, Identifiable, Sendable, Equatable, Hashable {
     }
 
     var date: Date? { lastActive.map { Date(timeIntervalSince1970: $0) } }
+
+    /// The preview as Slack draws it: a link reads as its words, not as the
+    /// `<https://...|https://...>` the session store keeps (2026-10-25).
+    /// A picture sent in Slack is filed as `[Image attached at: /Users/.../cache/...]`;
+    /// the list says there was a picture, not where Hermes keeps it.
+    var displayPreview: String {
+        HermesSlackText.plain(preview)
+            .replacing(#/\[Image attached at: [^\]]*(\]|$)/#, with: "[画像]")
+    }
+
+    /// When, the way Slack's list says it: the time today, then 昨日, then the
+    /// weekday within a week, then the date. A bare "20:57" on yesterday's row
+    /// read as today.
+    func listDate(now: Date = Date(), calendar: Calendar = .current) -> String? {
+        guard let date else { return nil }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)).day ?? 0
+        // A time a little ahead of the phone's clock is still today.
+        if days <= 0 {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        if days == 1 { return "昨日" }
+        // Read in the same calendar the days were counted in.
+        func style(_ base: Date.FormatStyle) -> Date.FormatStyle {
+            var style = base
+            style.calendar = calendar
+            style.timeZone = calendar.timeZone
+            style.locale = Locale(identifier: "ja_JP")
+            return style
+        }
+        if days < 7 {
+            return date.formatted(style(.dateTime.weekday(.wide)))
+        }
+        if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+            return date.formatted(style(.dateTime.month(.defaultDigits).day()))
+        }
+        return date.formatted(style(.dateTime.year().month(.defaultDigits).day()))
+    }
+}
+
+/// Slack's message markup, read the way Slack shows it.
+///
+/// Hermes keeps what Slack sent: `<https://x|label>` for a link, `<@U123|name>` for
+/// a mention, `<!here>`, and `&amp;` `&lt;` `&gt;` for the three characters Slack
+/// escapes. Shown raw, a preview was mostly angle brackets and a URL twice over.
+/// Only those forms are touched: a link must name a scheme Slack links, so
+/// `<T: Equatable>`, `<std::vector>` or `<C:/Users/...>` stay as written. The
+/// escapes are undone only for words that came through Slack (`unescaping`); the
+/// harness's own answer is the model's text, where `&amp;` may be meant literally.
+enum HermesSlackText {
+    struct Token: Equatable {
+        var text: String
+        var link: URL?
+    }
+
+    private static let pattern = try! NSRegularExpression(pattern: "<([^<>\\s][^<>]*)>")
+    /// What Slack itself links. Anything else with a colon is ordinary writing.
+    private static let schemes: Set<String> = ["http", "https", "mailto", "slack", "tel", "ftp"]
+    /// Slack's ids: users and bots (U, W, B), channels (C, G, D), user groups (S).
+    private static let mention = try! NSRegularExpression(pattern: "^@[UWB][A-Z0-9]+$")
+    private static let channel = try! NSRegularExpression(pattern: "^#[CGD][A-Z0-9]+$")
+    private static let special = try! NSRegularExpression(pattern: "^!(here|channel|everyone|subteam\\^[A-Z0-9]+|date\\^.+)$")
+
+    /// The words, and the link each linked piece points at, in order.
+    static func tokens(_ text: String, unescaping: Bool = true) -> [Token] {
+        let source = text as NSString
+        let words = { (piece: String) in unescaping ? unescape(piece) : piece }
+        var tokens: [Token] = []
+        var cursor = 0
+        for match in pattern.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+            let inner = source.substring(with: match.range(at: 1))
+            guard let token = token(inner) else { continue }
+            if match.range.location > cursor {
+                tokens.append(Token(text: words(source.substring(with: NSRange(location: cursor, length: match.range.location - cursor)))))
+            }
+            tokens.append(token)
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < source.length {
+            tokens.append(Token(text: words(source.substring(from: cursor))))
+        }
+        return tokens
+    }
+
+    static func plain(_ text: String, unescaping: Bool = true) -> String {
+        tokens(text, unescaping: unescaping).map(\.text).joined()
+    }
+
+    /// The same words with each link tappable, for the conversation itself.
+    static func attributed(_ text: String, unescaping: Bool = true) -> AttributedString {
+        var result = AttributedString()
+        for token in tokens(text, unescaping: unescaping) {
+            var piece = AttributedString(token.text)
+            if let link = token.link { piece.link = link }
+            result += piece
+        }
+        return result
+    }
+
+    private static func matches(_ expression: NSRegularExpression, _ text: String) -> Bool {
+        expression.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
+    private static func token(_ inner: String) -> Token? {
+        let parts = inner.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let target = parts[0]
+        let label = parts.count > 1 && !parts[1].isEmpty ? unescape(parts[1]) : nil
+        switch target.first {
+        case "@":
+            guard matches(mention, target) else { return nil }
+            return Token(text: label.map { $0.hasPrefix("@") ? $0 : "@" + $0 } ?? target)
+        case "#":
+            guard matches(channel, target) else { return nil }
+            return Token(text: label.map { $0.hasPrefix("#") ? $0 : "#" + $0 } ?? target)
+        case "!":
+            // <!here>, <!channel>, <!subteam^ID|@group>, <!date^...|fallback>.
+            guard matches(special, target) else { return nil }
+            if let label { return Token(text: label) }
+            let word = target.dropFirst().split(separator: "^").first.map(String.init) ?? ""
+            return Token(text: "@" + word)
+        default:
+            guard let colon = target.firstIndex(of: ":"),
+                  schemes.contains(target[..<colon].lowercased()) else { return nil }
+            let address = unescape(target)
+            let shown = label ?? (address.hasPrefix("mailto:") ? String(address.dropFirst("mailto:".count)) : address)
+            return Token(text: shown, link: URL(string: address))
+        }
+    }
+
+    private static func unescape(_ text: String) -> String {
+        text.replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
 }
 
 struct HermesRooms: Decodable, Sendable {
@@ -243,12 +377,14 @@ struct HermesMirror: Decodable, Sendable, Equatable {
 }
 
 enum HermesError: LocalizedError, Equatable {
-    case emptyMessage, tooManyImages, response(Int, String), unreachable
+    case emptyMessage, tooManyImages, textTooLong, messageTooLarge, response(Int, String), unreachable
 
     var errorDescription: String? {
         switch self {
         case .emptyMessage: "メッセージを入力してください。"
         case .tooManyImages: "画像は 4 枚までです。"
+        case .textTooLong: "本文を 8,000 文字以内にしてください。"
+        case .messageTooLarge: "送信できる容量を超えています。画像を減らしてください。"
         case .response(_, let message): message
         case .unreachable: "サーバーの応答を確認できませんでした。"
         }

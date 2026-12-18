@@ -28,6 +28,14 @@ struct TalkSlashCatalog: Decodable, Sendable {
     var commands: [Command]
     static let claude = load("slash_builtin_claude_2.1.290")
     static let codex = load("slash_builtin_codex_0.160.0")
+    static let agy = load("slash_builtin_agy_1.5.12")
+    static func agent(for agent: String?) -> String {
+        switch agent {
+        case "codex": "codex"
+        case "agy": "agy"
+        default: "claude"
+        }
+    }
     private static func load(_ name: String) -> [TalkSlashEntry] {
         guard let url = Bundle.main.url(forResource: name, withExtension: "json"),
               let data = try? Data(contentsOf: url),
@@ -39,7 +47,8 @@ struct TalkSlashCatalog: Decodable, Sendable {
         return String(draft.prefix { !$0.isWhitespace })
     }
     static func inserting(_ call: String, in draft: String) -> String {
-        if draft.hasPrefix("/"), let first = command(in: draft) {
+        if draft.hasPrefix("/"), let first = command(in: draft),
+           !first.dropFirst().contains("/"), !first.contains("\\") {
             let tail = draft.dropFirst(first.count).drop(while: { $0 == " " || $0 == "\t" })
             return call + " " + tail
         }
@@ -92,10 +101,16 @@ struct TalkSlashSkills: Codable, Sendable {
         skills = defaults.data(forKey: "talk.slash.skills:" + base)
             .flatMap { try? JSONDecoder().decode(TalkSlashSkills.self, from: $0) }
         showsSkills = skills != nil
-        // Prepare the two local catalogs before the sheet's tap.
-        _ = TalkSlashCatalog.claude; _ = TalkSlashCatalog.codex
+        // Prepare the local catalogs before the sheet's tap.
+        _ = TalkSlashCatalog.claude; _ = TalkSlashCatalog.codex; _ = TalkSlashCatalog.agy
     }
-    var builtIns: [TalkSlashEntry] { agent == "codex" ? TalkSlashCatalog.codex : TalkSlashCatalog.claude }
+    var builtIns: [TalkSlashEntry] {
+        switch agent {
+        case "codex": TalkSlashCatalog.codex
+        case "agy": TalkSlashCatalog.agy
+        default: TalkSlashCatalog.claude
+        }
+    }
     var skillEntries: [TalkSlashEntry] { skills?.entries(agent: agent) ?? [] }
     var recents: [TalkSlashEntry] {
         let current = builtIns + skillEntries
@@ -109,15 +124,22 @@ struct TalkSlashSkills: Codable, Sendable {
         revision += 1
     }
     func inline(_ draft: String) -> [TalkSlashEntry] {
+        Array(completions(draft).prefix(5))
+    }
+    private func completions(_ draft: String) -> [TalkSlashEntry] {
         guard let query = TalkSlashCatalog.inlineQuery(draft) else { return [] }
         let prefix = query.lowercased()
-        return Array((builtIns + skillEntries).filter {
+        return (builtIns + skillEntries).filter {
             $0.selectable && String($0.call.dropFirst()).lowercased().hasPrefix(prefix)
-        }.prefix(5))
+        }
     }
     func entry(for draft: String) -> TalkSlashEntry? {
         guard let call = TalkSlashCatalog.command(in: draft) else { return nil }
         return (builtIns + skillEntries).first { $0.call == call }
+    }
+    func inserting(_ selected: TalkSlashEntry, in draft: String) -> String {
+        guard entry(for: draft) != nil || !completions(draft).isEmpty else { return selected.call + " " + draft }
+        return TalkSlashCatalog.inserting(selected.call, in: draft)
     }
     func applySkills(_ value: TalkSlashSkills?, notFound: Bool = false) {
         if notFound {

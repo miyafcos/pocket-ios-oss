@@ -9,8 +9,7 @@ enum HermesLook {
     static let accent = Color(red: 0.42, green: 0.36, blue: 0.80)
     static let tint = Color(red: 0.42, green: 0.36, blue: 0.80).opacity(0.14)
     static let mark = "sparkles"
-    /// upscale and reads slightly soft. Replace the imageset if a larger original
-    /// turns up; nothing else has to change.
+    /// Replace the imageset to change the avatar; nothing else has to change.
     static let avatar = "HarnessAvatar"
     static let name = "ハーネス"
 }
@@ -33,10 +32,15 @@ struct HermesRoomsView: View {
                 }
             }
             if !shown.isEmpty {
-                ForEach(Array(shown.enumerated()), id: \.element.id) { index, room in
+                // A plain iOS list, the way Slack's own iOS app lists a DM's threads:
+                // full-width rows on the page, the system hairline starting at the
+                // text, the system press highlight. Not a rounded card on grey.
+                ForEach(shown) { room in
                     Button { open(room) } label: { row(room) }
-                        .buttonStyle(.plain)
-                        .modifier(PocketRowStyle(first: index == 0, last: index == shown.count - 1))
+                        .listRowInsets(EdgeInsets(top: 0, leading: PocketLayout.leading, bottom: 0, trailing: PocketLayout.leading))
+                        // Lines between rows only, not one ruled across the top of the list.
+                        .listRowSeparator(room.id == shown.first?.id ? .hidden : .automatic, edges: .top)
+                        .alignmentGuide(.listRowSeparatorLeading) { _ in PocketLayout.mark + PocketLayout.gap }
                         .accessibilityIdentifier("hermes.room.\(room.id)")
                 }
             } else if store.loaded && store.failure == nil {
@@ -47,8 +51,7 @@ struct HermesRoomsView: View {
         }
         .listStyle(.plain)
         .environment(\.defaultMinListRowHeight, 0)
-        .scrollContentBackground(.hidden)
-        .background(Color(uiColor: .systemGroupedBackground))
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle(HermesLook.name)
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("hermes.rooms")
@@ -63,20 +66,21 @@ struct HermesRoomsView: View {
                     // No "DM" chip: it marked the root as the one DM, and there is no
                     // such row. A root is a conversation started from this phone,
                     // and it reads like any other.
-                    Text(room.displayTitle).font(PocketType.name).lineLimit(1)
+                    Text(room.displayTitle).font(PocketType.name).foregroundStyle(.primary).lineLimit(1)
                     Spacer(minLength: 4)
-                    if let date = room.date {
-                        Text(date.formatted(date: .omitted, time: .shortened))
-                            .font(PocketType.small).foregroundStyle(.secondary)
+                    if let when = room.listDate() {
+                        Text(when).font(PocketType.small).foregroundStyle(.secondary)
                     }
                 }
-                if !room.preview.isEmpty {
-                    Text(room.preview).font(PocketType.meta).foregroundStyle(.secondary).lineLimit(2)
+                let preview = room.displayPreview
+                if !preview.isEmpty {
+                    Text(preview).font(PocketType.meta).foregroundStyle(.secondary).lineLimit(2)
                 }
                 Text("\(room.messageCount) 件").font(PocketType.small).foregroundStyle(.tertiary)
             }
         }
         .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
 }
@@ -114,76 +118,137 @@ struct HermesTalkView: View {
     @Bindable var store: HermesTalkStore
 
     var body: some View {
-        VStack(spacing: 0) {
-            transcript
-            // A view of its own, so a keystroke re-evaluates the composer and not the
-            // whole transcript above it.
-            HermesReplyComposer(store: store)
-            if HermesDryTurn.gated {
-                Button("検証を次へ") { HermesDryTurn.advanceEnding() }
-                    .accessibilityIdentifier("hermes.test.advance")
+        transcript
+            // The composer is the bottom edge of the screen, not a block stacked under
+            // the transcript: as a safe-area inset it rides on the keyboard, and the
+            // transcript's last line stays above it instead of sliding underneath.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    // A view of its own, so a keystroke re-evaluates the composer and not
+                    // the whole transcript above it.
+                    HermesReplyComposer(store: store)
+                    if HermesDryTurn.gated {
+                        Button("検証を次へ") { HermesDryTurn.advanceEnding() }
+                            .accessibilityIdentifier("hermes.test.advance")
+                            .frame(maxWidth: .infinity)
+                            .background(Color(uiColor: .systemBackground))
+                    }
+                }
             }
-        }
-        .background(Color(uiColor: .systemGroupedBackground))
-        .navigationTitle(store.room.displayTitle)
-        .navigationBarTitleDisplayMode(.inline)
-        .tint(HermesLook.accent)
+            .background(Color(uiColor: .systemBackground))
+            .navigationTitle(store.room.displayTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .tint(HermesLook.accent)
     }
 
-    private static let bottom = "hermes.bottom"
+    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var follow = HermesFollow()
+    @State private var scrollingByHand = false
 
-    private var transcript: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if let loadError = store.loadError {
-                        Text(loadError).font(PocketType.meta).foregroundStyle(.secondary)
-                    }
-                    if !store.loaded { ProgressView().frame(maxWidth: .infinity) }
+    @ViewBuilder private var transcript: some View {
+        // The scroll view is made once the transcript is here, so it opens on the
+        // newest line. Made empty and filled afterwards, a lazy stack scrolled to an
+        // end it had only estimated, and a long room opened on its last answer with
+        // the rest of the screen blank under it (2026-10-25 screenshot).
+        if store.loaded {
+            scroller
+        } else {
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var scroller: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
                     // One view type per row, rather than a `switch` written into the
                     // ForEach. With the switch here and the composer in this same view,
                     // typing one letter in the longest conversation left the app spinning
                     // at full CPU inside the lazy stack's placement (sampled 2026-09-16;
                     // master did not). Both were changed together; the UI test types into
                     // that conversation to hold it.
-                    ForEach(store.rows) { row in
-                        HermesRowView(row: row)
-                    }
-                    status
-                    ForEach(store.approvals) { approval in
-                        HermesApprovalCard(approval: approval, busy: store.answering != nil) { choice in
-                            Task { await store.answer(approval, choice: choice) }
-                        }
-                    }
-                    if let failure = store.approvalFailure {
-                        Text(failure).font(PocketType.small).foregroundStyle(.secondary)
-                            .accessibilityIdentifier("hermes.approval.failure")
-                    }
-                    // The answer as it arrives, under the work that led to it -- where the
-                    // finished answer will sit.
-                    if !store.streaming.isEmpty {
-                        HermesMessageView(message: HermesMessage(id: "streaming", role: "assistant", text: store.streaming))
-                    }
-                    Color.clear.frame(height: 1).id(Self.bottom)
+                ForEach(store.rows) { row in
+                    HermesRowView(row: row)
                 }
-                .padding(.horizontal, PocketLayout.leading)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                status
+                ForEach(store.approvals) { approval in
+                    HermesApprovalCard(approval: approval, busy: store.answering != nil) { choice in
+                        Task { await store.answer(approval, choice: choice) }
+                    }
+                }
+                if let failure = store.approvalFailure {
+                    Text(failure).font(PocketType.small).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("hermes.approval.failure")
+                }
+                // The answer as it arrives, under the work that led to it -- where the
+                // finished answer will sit.
+                if !store.streaming.isEmpty {
+                    HermesMessageView(message: HermesMessage(id: "streaming", role: "assistant", text: store.streaming))
+                }
             }
-            // On the scroll view, not on the screen: an identifier on the outer
-            // container replaces every child's own, so the composer's controls
-            // all answered to "hermes.talk" and none to their own name.
-            .accessibilityIdentifier("hermes.talk")
-            .onChange(of: store.messages.count) { _, _ in scroll(proxy) }
-            .onChange(of: store.streaming) { _, _ in scroll(proxy) }
-            .onChange(of: store.phase) { _, _ in scroll(proxy) }
-            .onChange(of: store.work?.lines.count) { _, _ in scroll(proxy) }
-            .onChange(of: store.approvals.count) { _, _ in scroll(proxy) }
+            .padding(.horizontal, PocketLayout.leading)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .scrollPosition($position)
+        // Open on the newest line, and while the room is shorter than the screen keep
+        // it down by the composer, as a chat does, rather than at the top over blank.
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(.bottom, for: .alignment)
+        .scrollDismissesKeyboard(.interactively)
+        // The keyboard coming up shrinks the visible room from below. Reading the newest
+        // line, the reader keeps it: without this the composer rose and the last answer
+        // stayed where it was, under the keys (2026-10-25 UI test).
+        // It arrives as a shorter container (665 -> 364 pt measured on an iPhone 17 Pro).
+        .onScrollGeometryChange(for: HermesScrollEdge.self) { geometry in
+            HermesScrollEdge(height: geometry.containerSize.height, top: geometry.visibleRect.minY,
+                             fromBottom: geometry.contentSize.height - geometry.visibleRect.maxY)
+        } action: { old, new in
+            // Status-bar jumps and accessibility paging may skip the drag phases.
+            // A growing reply alone does not move the viewport up. Our own scrolls
+            // move toward the bottom and must not suspend following mid-animation.
+            let stableHeight = abs(new.height - old.height) < 1
+            let earlier = new.top < old.top && new.fromBottom > old.fromBottom
+            let returning = !follow.followsLatest && new.top > old.top && new.fromBottom < old.fromBottom
+            follow.update(distance: new.fromBottom, userMoved: scrollingByHand || (stableHeight && (earlier || returning)))
+            if follow.followsLatest && new.height < old.height - 1 && old.fromBottom < 80 { position.scrollTo(edge: .bottom) }
+        }
+        // On the scroll view, not on the screen: an identifier on the outer
+        // container replaces every child's own, so the composer's controls
+        // all answered to "hermes.talk" and none to their own name.
+        .accessibilityIdentifier("hermes.talk")
+        .onScrollPhaseChange { _, phase, context in
+            let moving = phase == .interacting || phase == .decelerating
+            if moving || scrollingByHand {
+                let geometry = context.geometry
+                follow.update(distance: geometry.contentSize.height - geometry.visibleRect.maxY, userMoved: true)
+            }
+            scrollingByHand = moving
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !follow.followsLatest {
+                Button(store.approvals.isEmpty ? "最新へ" : "承認待ち・最新へ", systemImage: "arrow.down") {
+                    follow.resume()
+                    scroll()
+                }
+                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).padding(8)
+                .accessibilityIdentifier("hermes.latest")
+            }
+        }
+        .onChange(of: store.messages.count) { _, _ in scroll() }
+        .onChange(of: store.streaming) { _, _ in scroll() }
+        .onChange(of: store.phase) { _, phase in
+            if phase == .sending { follow.resume() }
+            scroll()
+        }
+        .onChange(of: store.work?.lines.count) { _, _ in scroll() }
+        .onChange(of: store.approvals.count) { _, _ in scroll() }
     }
 
-    private func scroll(_ proxy: ScrollViewProxy) {
-        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(Self.bottom, anchor: .bottom) }
+    private func scroll() {
+        guard follow.followsLatest else { return }
+        // By edge, not by the id of a last row: a lazy stack places an id it has not
+        // laid out from an estimate, which is how a scroll could land past the end.
+        withAnimation(.easeOut(duration: 0.18)) { position.scrollTo(edge: .bottom) }
     }
 
     @ViewBuilder private var status: some View {
@@ -209,6 +274,21 @@ struct HermesTalkView: View {
     }
 }
 
+struct HermesFollow {
+    private(set) var followsLatest = true
+    mutating func update(distance: CGFloat, userMoved: Bool) {
+        if userMoved { followsLatest = distance < 80 }
+    }
+    mutating func resume() { followsLatest = true }
+}
+
+/// How tall the visible room is, and how far its newest line is below the view.
+private struct HermesScrollEdge: Equatable {
+    var height: CGFloat
+    var top: CGFloat
+    var fromBottom: CGFloat
+}
+
 /// A transcript row: a message, or a turn's folded work.
 private struct HermesRowView: View {
     let row: HermesRow
@@ -225,9 +305,40 @@ private struct HermesRowView: View {
 private struct HermesReplyComposer: View {
     @Bindable var store: HermesTalkStore
     @FocusState private var composing: Bool
+    @State private var confirmRecovery = false
 
     var body: some View {
         VStack(spacing: 6) {
+            if let pending = store.pendingSend, store.phase == .idle {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(pending.outcome == .notSent ? "送信できなかった内容を保持しています" : "送信結果を確認できない内容を保持しています")
+                        .font(PocketType.small)
+                    if !pending.text.isEmpty { Text(pending.text).font(PocketType.meta).lineLimit(3).textSelection(.enabled) }
+                    if !pending.images.isEmpty { Text("画像 \(pending.images.count) 枚").font(PocketType.meta) }
+                    Button("下書きに戻す") {
+                        if pending.outcome == .notSent { store.restorePending() }
+                        else { confirmRecovery = true }
+                    }
+                    .disabled(!store.canRestorePending)
+                    .accessibilityIdentifier("hermes.recovery.restore")
+                    if !store.canRestorePending { Text("入力中の下書きを退避してから戻せます。").font(PocketType.meta) }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("hermes.recovery")
+            }
+            if let error = store.loadError {
+                HStack {
+                    Text(error).font(PocketType.meta).foregroundStyle(.secondary)
+                    Button("再読み込み") { Task { await store.load() } }
+                        .disabled(store.loadingHistory)
+                }
+            }
+            if let error = store.recoveryError {
+                Text(error).font(PocketType.meta).accessibilityIdentifier("hermes.recovery.error")
+            }
+            if let failure = store.photos.failure {
+                Text(failure).font(PocketType.meta).foregroundStyle(.secondary)
+            }
             if store.videos.isVisible {
                 VideoAttachmentStrip(model: store.videos, onRemove: store.removeVideo)
             }
@@ -236,7 +347,7 @@ private struct HermesReplyComposer: View {
                 HermesAttachmentStrip(attachments: $store.attachments)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                HermesAttachButton(attachments: $store.attachments, draft: $store.draft, videoBusy: store.videos.busy) { provider in
+                HermesAttachButton(photos: store.photos, attachments: $store.attachments, draft: $store.draft, videoBusy: store.videos.busy) { provider in
                     Task { await store.attachVideo(VideoSelection(provider: provider)) }
                 }
                 // A UIKit text view, so a copied picture can be pasted here (HermesPaste.swift).
@@ -244,25 +355,44 @@ private struct HermesReplyComposer: View {
                                     onVideo: { provider in Task { await store.attachVideo(VideoSelection(provider: provider)) } }, videoPaths: { store.videos.records.map(\.path) }) { image in
                     HermesAttachButton.attach(image, to: &store.attachments)
                 }
-                    .background(Color(uiColor: .secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 18))
                 Button {
                     HermesComposerField.endEditing()
                     Task { await store.send() }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 30))
-                        .foregroundStyle(store.canSend ? HermesLook.accent : Color.secondary.opacity(0.4))
+                        .foregroundStyle(store.loaded && store.canSend ? HermesLook.accent : Color.secondary.opacity(0.4))
                 }
-                .disabled(!store.canSend)
+                .disabled(!store.loaded || !store.canSend)
                 .accessibilityLabel("送信")
                 .accessibilityIdentifier("hermes.send")
             }
         }
-        .padding(.horizontal, PocketLayout.leading)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-        .background(.bar)
+        .disabled(store.preparingMessage)
+        .confirmationDialog("すでに届いている可能性があります", isPresented: $confirmRecovery, titleVisibility: .visible) {
+            Button("履歴を確認したので下書きに戻す") { store.restorePending() }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("同じ内容を再送すると二重に届く場合があります。会話の履歴を確認してください。ここでは送信しません。")
+        }
+        .modifier(HermesComposerChrome())
+    }
+}
+
+/// Both harness composers are the bottom edge of their screen, the way Slack's is:
+/// one full-width bar on the page colour, a hairline above it, the words typed
+/// straight onto it. Not a pill floating over a grey band.
+struct HermesComposerChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 6)
+            .frame(maxWidth: .infinity)
+            // Fills under the home indicator too, so nothing below the bar reads as
+            // a gap; with the keyboard up the bar sits right on it.
+            .background(Color(uiColor: .systemBackground))
+            .overlay(alignment: .top) { Divider() }
     }
 }
 
@@ -289,9 +419,10 @@ struct HermesMessageView: View {
                         HermesPictureGrid(sources: message.images, trailing: true)
                     }
                     if !message.text.isEmpty {
-                        Text(message.text)
+                        Text(HermesSlackText.attributed(message.text))
                             .font(PocketType.text)
-                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .lineSpacing(PocketType.lineSpacing)
+                            .padding(.horizontal, PocketLayout.bubblePaddingX).padding(.vertical, PocketLayout.bubblePaddingY)
                             .background(HermesLook.tint, in: RoundedRectangle(cornerRadius: PocketLayout.bubbleRadius))
                             .textSelection(.enabled)
                     }
@@ -313,13 +444,23 @@ struct HermesMessageView: View {
                         HermesPictureGrid(sources: message.images + shown.images)
                     }
                     if !shown.text.isEmpty {
-                        Text(shown.text)
+                        // In a bubble of its own, the counterpart of the person's on the
+                        // right: without one the answer was loose text on the page and the
+                        // room did not read as a conversation (2026-10-25 screenshot).
+                        // The model's own text: links read, but `&amp;` stays as it wrote it.
+                        Text(HermesSlackText.attributed(shown.text, unescaping: false))
                             .font(PocketType.text)
                             .lineSpacing(PocketType.lineSpacing)
+                            .padding(.horizontal, PocketLayout.bubblePaddingX).padding(.vertical, PocketLayout.bubblePaddingY)
+                            .background(Color(uiColor: .secondarySystemBackground),
+                                        in: UnevenRoundedRectangle(topLeadingRadius: 6,
+                                                                   bottomLeadingRadius: PocketLayout.bubbleRadius,
+                                                                   bottomTrailingRadius: PocketLayout.bubbleRadius,
+                                                                   topTrailingRadius: PocketLayout.bubbleRadius))
                             .textSelection(.enabled)
                     }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 24)
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("hermes.message.assistant")
@@ -348,10 +489,10 @@ struct HermesHomeScreen: View {
     var body: some View {
         Group {
             if let store {
-                VStack(spacing: 0) {
-                    HermesRoomsView(store: store, open: openThread)
-                    composer(store)
-                }
+                // On the keyboard, as in a room: an inset rather than a block under the
+                // list, so the list scrolls under it and the bar rises with the keyboard.
+                HermesRoomsView(store: store, open: openThread)
+                    .safeAreaInset(edge: .bottom, spacing: 0) { composer(store) }
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -368,6 +509,9 @@ struct HermesHomeScreen: View {
     /// difference is exactly what went wrong before.
     private func composer(_ store: HermesRoomsStore) -> some View {
         VStack(spacing: 6) {
+            if let failure = store.photos.failure {
+                Text(failure).font(PocketType.meta).foregroundStyle(.secondary)
+            }
             if store.videos.isVisible {
                 VideoAttachmentStrip(model: store.videos, onRemove: store.removeVideo)
             }
@@ -381,7 +525,7 @@ struct HermesHomeScreen: View {
                     get: { store.attachments }, set: { store.attachments = $0 }))
             }
             HStack(alignment: .bottom, spacing: 8) {
-                HermesAttachButton(attachments: Binding(
+                HermesAttachButton(photos: store.photos, attachments: Binding(
                     get: { store.attachments }, set: { store.attachments = $0 }),
                     draft: Binding(get: { store.draft }, set: { store.draft = $0 }), videoBusy: store.videos.busy) { provider in
                         Task { await store.attachVideo(VideoSelection(provider: provider)) }
@@ -393,8 +537,6 @@ struct HermesHomeScreen: View {
                     HermesAttachButton.attach(image, to: &attachments)
                     store.attachments = attachments
                 }
-                    .background(Color(uiColor: .secondarySystemGroupedBackground),
-                                in: RoundedRectangle(cornerRadius: 18))
                 Button {
                     HermesComposerField.endEditing()
                     Task {
@@ -414,10 +556,8 @@ struct HermesHomeScreen: View {
                 .accessibilityIdentifier("hermes.new.send")
             }
         }
-        .padding(.horizontal, PocketLayout.leading)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-        .background(.bar)
+        .disabled(store.starting)
+        .modifier(HermesComposerChrome())
     }
 }
 

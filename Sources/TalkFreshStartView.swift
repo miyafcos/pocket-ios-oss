@@ -18,7 +18,7 @@ struct TalkFreshStartView: View {
     }
 
     private var spoken: String {
-        [product, "版 \(start.version)", "モデル \(start.model)",
+        [product, "版 \(start.version)", start.model.isEmpty ? nil : "モデル \(start.model)",
          start.effort.map { "思考量 \($0)" }, start.plan, start.mode?.label,
          "フォルダ \(start.folder)", metadata.isEmpty ? nil : metadata]
             .compactMap { $0 }.joined(separator: "、")
@@ -33,7 +33,7 @@ struct TalkFreshStartView: View {
             Text("v\(start.version)").font(.footnote).foregroundStyle(.secondary)
                 .padding(.top, 3).accessibilityIdentifier("talk.fresh.version")
             LaunchFlow(spacing: 6, centered: true) {
-                chip(start.model, identifier: "talk.fresh.model")
+                if !start.model.isEmpty { chip(start.model, identifier: "talk.fresh.model") }
                 if let effort = start.effort { chip("思考量 \(effort)", identifier: "talk.fresh.effort") }
                 if let plan = start.plan, !plan.isEmpty { chip(plan, identifier: "talk.fresh.plan") }
                 if let mode = start.mode {

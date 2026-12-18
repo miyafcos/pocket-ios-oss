@@ -16,25 +16,35 @@ final class HermesRoomsStore {
     /// dropped the moment Hermes's own title appears.
     private var pendingTitles: [String: String] = [:]
 
+    let photos = HermesPhotoSelection()
     let videos = VideoAttachments()
-    var draft = "" { didSet { videos.retain(in: draft) } }
-    var attachments: [String] = []
+    private var text = "" { didSet { videos.retain(in: text) } }
+    private var images: [String] = []
+    var draft: String {
+        get { text }
+        set { if !starting { text = newValue } }
+    }
+    var attachments: [String] {
+        get { images }
+        set { if !starting { images = newValue } }
+    }
     private(set) var starting = false
     private(set) var startFailure: String?
 
     func attachVideo(_ selection: VideoSelection) async {
-        guard !videos.busy else { return }
+        guard !starting, !videos.busy else { return }
         let upload = VideoUploadClient(base: client.base, session: client.session, dryRun: client.dryRun)
         if let record = await videos.attach(selection, client: upload) {
             draft = TalkAttachmentLines.adding(record.path, to: draft)
         }
     }
     func removeVideo(_ id: UUID) {
+        guard !starting else { return }
         if let path = videos.remove(id) { draft = TalkAttachmentLines.removing(path, from: draft) }
     }
 
     var canStart: Bool {
-        !starting && !videos.busy && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+        !starting && !photos.busy && !videos.busy && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
     }
 
     /// Start a new conversation from what is in the composer, and hand back the room
@@ -49,8 +59,9 @@ final class HermesRoomsStore {
         defer { starting = false }
         do {
             let started = try await client.startRoom(text: text, images: images)
-            draft = ""
-            attachments = []
+            self.text = ""
+            self.images = []
+            photos.cancel()
             let opening = HermesRoom.openingTitle(text)
             pendingTitles[started.sessionId] = opening
             var room = HermesRoom(id: started.sessionId, isRoot: true,
@@ -140,12 +151,25 @@ final class HermesTalkStore {
     let room: HermesRoom
     private let client: HermesClient
     private let clock: @Sendable (Double) async -> Void
+    private let recovery: HermesRecovery
+    private var restoringRecovery = false
+    private var recoveryReadable = true
+    private(set) var pendingSend: HermesRecovery.Pending?
+    private(set) var recoveryError: String?
 
     private(set) var messages: [HermesMessage] = []
     private(set) var streaming = ""
+    private var hasPartialReply = false
     private(set) var phase: Phase = .idle
     private(set) var failure: String?
     private(set) var loadError: String?
+    private(set) var loadingHistory = false
+    private var historyGeneration = 0
+    private var historyConfirmed = false
+    private(set) var preparingMessage = false
+    // Only pending during encoding. Reopening the same draft supersedes the
+    // old screen before it can replace the new screen's recovery record.
+    private static var encodingDrafts: [URL: String] = [:]
     private(set) var mirror: HermesMirror?
     private(set) var loaded = false
 
@@ -162,9 +186,10 @@ final class HermesTalkStore {
     /// The turn being followed: an approval answer is addressed to it.
     private(set) var following: String?
 
+    let photos = HermesPhotoSelection()
     let videos = VideoAttachments()
-    var draft = "" { didSet { videos.retain(in: draft) } }
-    var attachments: [String] = []
+    var draft = "" { didSet { videos.retain(in: draft); saveRecovery() } }
+    var attachments: [String] = [] { didSet { saveRecovery() } }
 
     /// The transcript as the room lists it, each turn's steps folded under one row.
     var rows: [HermesRow] { HermesRow.fold(messages) }
@@ -189,11 +214,86 @@ final class HermesTalkStore {
         room: HermesRoom,
         base: String,
         client: HermesClient? = nil,
-        clock: (@Sendable (Double) async -> Void)? = nil
+        clock: (@Sendable (Double) async -> Void)? = nil,
+        recoveryDirectory: URL?? = nil
     ) {
         self.room = room
-        self.client = client ?? HermesClient(base: base)
+        let transport = client ?? HermesClient(base: base)
+        self.client = transport
         self.clock = clock ?? { seconds in try? await Task.sleep(for: .seconds(seconds)) }
+        var directory = recoveryDirectory ?? HermesRecovery.defaultDirectory
+        if PocketStub.active, let scope = TalkLaunch.argument("-PocketRecoveryScope"), Destination.validID(scope) {
+            directory = directory?.appendingPathComponent("ui-" + scope, isDirectory: true)
+        }
+        self.recovery = HermesRecovery(base: transport.base, roomID: room.id,
+            directory: transport.dryRun ? nil : directory)
+        if let file = recovery.file { Self.encodingDrafts[file] = nil }
+        restoringRecovery = true
+        defer { restoringRecovery = false }
+        do {
+            let saved = try recovery.load()
+            draft = saved.draft
+            attachments = saved.images
+            pendingSend = saved.pending
+        } catch {
+            recoveryReadable = false
+            recoveryError = "送信内容の控えを読み込めません。控えを保護するため送信を止めています。"
+        }
+    }
+
+    private func recoveryState() -> HermesRecovery.State {
+        HermesRecovery.State(draft: draft, images: attachments, pending: pendingSend)
+    }
+    @discardableResult private func saveRecovery() -> Bool {
+        guard !restoringRecovery else { return true }
+        guard recoveryReadable else { return false }
+        do {
+            if recovery.file != nil {
+                let saved = try recovery.saveDraft(draft, images: attachments)
+                pendingSend = saved.pending
+            }
+            recoveryError = nil
+            return true
+        } catch {
+            recoveryError = "送信内容を端末に保存できません。送信せずに内容を保持しています。"
+            return false
+        }
+    }
+    private func finishRecovery(_ pending: HermesRecovery.Pending, outcome: HermesRecovery.Pending.Outcome?) {
+        do {
+            if recovery.file != nil {
+                let saved = try recovery.finish(id: pending.id, outcome: outcome)
+                pendingSend = saved.pending
+            } else {
+                pendingSend = outcome.map { result in
+                    var updated = pending
+                    updated.outcome = result
+                    return updated
+                }
+            }
+        } catch {
+            pendingSend = pending
+            pendingSend?.outcome = outcome ?? .uncertain
+            recoveryError = "送信結果の控えを更新できません。内容は保持しています。"
+        }
+    }
+    var canRestorePending: Bool { pendingSend != nil && phase == .idle && !photos.busy && draft.isEmpty && attachments.isEmpty }
+    func restorePending() {
+        guard canRestorePending else { return }
+        var saved: HermesRecovery.State
+        do {
+            saved = recovery.file == nil ? recoveryState() : try recovery.load()
+            guard saved.pending?.id == pendingSend?.id, saved.restore() else { return }
+            try recovery.save(saved)
+        } catch { recoveryError = "下書きへの復元を保存できません。送信内容の控えは残しています。"; return }
+        restoringRecovery = true
+        draft = saved.draft
+        attachments = saved.images
+        let restoredID = pendingSend?.id
+        pendingSend = nil
+        messages.removeAll { $0.id == restoredID && restoredID != nil }
+        restoringRecovery = false
+        recoveryError = nil
     }
 
     func attachVideo(_ selection: VideoSelection) async {
@@ -208,8 +308,9 @@ final class HermesTalkStore {
     }
 
     var canSend: Bool {
-        phase == .idle && !videos.busy && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                           || !attachments.isEmpty)
+        phase == .idle && !preparingMessage && !loadingHistory && (loadError == nil || historyConfirmed)
+            && recoveryReadable && pendingSend == nil && !photos.busy && !videos.busy
+            && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
     }
 
     /// Read the transcript, and pick up a turn the server is still running in it.
@@ -219,11 +320,23 @@ final class HermesTalkStore {
     /// stopped. `rejoining` is off only for the read that ends a followed turn, so a turn
     /// that stopped being followed for another reason is not picked straight back up.
     func load(rejoining: Bool = true) async {
+        guard phase == .idle, following == nil, !preparingMessage else { return }
+        historyGeneration += 1
+        let generation = historyGeneration
+        loadingHistory = true
         do {
             let transcript = try await client.transcript(room.id)
+            guard generation == historyGeneration else { return }
+            loadingHistory = false
             // The pictures the server kept come as paths under the API; the rows
             // are stored ready to draw.
+            if hasPartialReply {
+                streaming = ""
+                failure = nil
+                hasPartialReply = false
+            }
             messages = transcript.messages.map(client.resolvingImages)
+            historyConfirmed = true
             loadError = nil
             loaded = true
             if rejoining, following == nil, phase == .idle, let active = transcript.activeTurnId {
@@ -232,14 +345,16 @@ final class HermesTalkStore {
                 await follow(active, rejoined: true)
             }
         } catch {
+            guard generation == historyGeneration else { return }
+            loadingHistory = false
             loadError = error.localizedDescription
+            loaded = true
         }
-        loaded = true
     }
 
     /// A brand-new room has nothing to load yet; say so, so the screen shows the
     /// conversation starting rather than a spinner waiting on a read it skipped.
-    func markLoaded() { loaded = true }
+    func markLoaded() { historyConfirmed = true; loaded = true }
 
     /// Follow a turn the room list already started for this new room.
     ///
@@ -257,10 +372,44 @@ final class HermesTalkStore {
         await follow(opening.turnID)
     }
 
-    func send() async {
+    func send(encode: @escaping @Sendable (String, [String]) throws -> HermesClient.Message = {
+        try HermesClient.Message(text: $0, images: $1)
+    }) async {
         guard canSend else { return }
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let images = attachments
+        let original = draft, images = attachments
+        let text = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pending = HermesRecovery.Pending(text: text, images: images)
+        let message: HermesClient.Message
+        let journal: Data?
+        let persist = recovery.file != nil
+        preparingMessage = true
+        if let file = recovery.file { Self.encodingDrafts[file] = pending.id }
+        let result = await Task.detached(priority: .userInitiated) {
+            let message = try encode(text, images)
+            let data = persist ? try JSONEncoder().encode(HermesRecovery.State(pending: pending)) : nil
+            return (message, data)
+        }.result
+        preparingMessage = false
+        if let file = recovery.file {
+            guard Self.encodingDrafts[file] == pending.id else { return }
+            Self.encodingDrafts[file] = nil
+        }
+        do { (message, journal) = try result.get() }
+        catch { failure = error.localizedDescription; return }
+        // Never clear an edit that arrived while encoding, or post it under an old draft.
+        guard !Task.isCancelled, canSend, draft == original, attachments == images else { return }
+        do { if let journal { try recovery.saveEncoded(journal) } }
+        catch { recoveryError = "送信内容を端末に保存できません。送信せずに内容を保持しています。"; return }
+        pendingSend = pending
+        // A failed reconciliation can leave a visibly partial answer. Never
+        // fold its tail into the next stream, or present it as a complete turn.
+        if hasPartialReply {
+            let notice = failure ?? "返信の一部だけを表示しています。"
+            messages.append(HermesMessage(id: nil, role: "assistant",
+                text: streaming.isEmpty ? notice : notice + "\n" + streaming))
+            streaming = ""
+            hasPartialReply = false
+        }
         failure = nil
         mirror = nil
         // Shown straight away, in the transcript's own shape, so the room does
@@ -268,16 +417,28 @@ final class HermesTalkStore {
         // the end replaces it with the row Hermes actually recorded. The pictures
         // go on it as sent: they are the same bytes the server will hand back.
         messages.append(HermesMessage(
-            id: nil, role: "user", text: text,
+            id: pending.id, role: "user", text: text,
             timestamp: Date().timeIntervalSince1970, images: images))
+        // The pending record already contains the empty draft. Avoid encoding it twice more.
+        restoringRecovery = true
         draft = ""
         attachments = []
+        restoringRecovery = false
+        photos.cancel()
         phase = .sending
         do {
-            let started = try await client.send(room.id, text: text, images: images)
+            let started = try await client.send(room.id, message: message)
+            finishRecovery(pending, outcome: nil)
             await follow(started.turnId)
         } catch {
-            failure = error.localizedDescription
+            if case HermesError.response(413, _) = error {
+                finishRecovery(pending, outcome: .notSent)
+                failure = HermesError.messageTooLarge.localizedDescription
+            } else {
+                let notSent = error is HermesBeforeSendError || (error as? HermesError) == .emptyMessage || (error as? HermesError) == .tooManyImages
+                finishRecovery(pending, outcome: notSent ? .notSent : .uncertain)
+                failure = error.localizedDescription
+            }
             phase = .idle
         }
     }
@@ -303,6 +464,7 @@ final class HermesTalkStore {
         var cursor = 0
         var silent = 0.0
         var streamed = false
+        var truncated = false
         while !Task.isCancelled {
             let wait = silent >= Self.quietAfter ? Self.idlePollSeconds : Self.pollSeconds
             await clock(wait)
@@ -315,6 +477,7 @@ final class HermesTalkStore {
                 break
             }
             if turn.cursor != cursor { silent = 0; streamed = true }
+            truncated = truncated || turn.truncated
             cursor = turn.cursor
             for event in turn.events { apply(event) }
             expireApprovals()
@@ -328,7 +491,15 @@ final class HermesTalkStore {
         following = nil
         // A rejoined turn is read again at the end regardless: the transcript loaded on
         // the way in may already hold rows of it, and only a fresh read says which.
-        if settle(streamed: streamed) || rejoined { await load(rejoining: false) }
+        let partial = streaming
+        if settle(streamed: streamed && !truncated) || rejoined {
+            await load(rejoining: false)
+            if truncated, loadError != nil {
+                hasPartialReply = true
+                streaming = partial
+                failure = partial.isEmpty ? "返信を取得できませんでした。" : "返信の一部だけを表示しています。"
+            }
+        }
     }
 
     /// Answer an approval the way Slack's buttons do.

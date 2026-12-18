@@ -8,10 +8,25 @@ struct DocViewerTarget: Hashable, Sendable, Identifiable {
     var base: String
     var path: String
     var meta: FileMeta
+    var initialHeading:String?
     var id: String { base + "|" + path }
     var title: String { FileOpen.name(path) }
     var kind: FileOpen.Kind { FileOpen.Kind.named(meta.kind) }
     var url: URL? { FileOpen.contentURL(base: base, path: path) }
+    var webURL: URL? {
+        guard kind == .html, let raw = meta.hubUrl, !DocText.secretFile(path),
+              let parts = URLComponents(string:raw), let scheme = parts.scheme?.lowercased(),
+              ["http","https"].contains(scheme), parts.host?.isEmpty == false else { return nil }
+        // The PC may match just the filename outside its mirror. Compare
+        // the entire shelf path, splitting before decoding each component.
+        let source = path.replacingOccurrences(of:"\\",with:"/").components(separatedBy:"/")
+        let shelf = parts.percentEncodedPath.components(separatedBy:"/").dropFirst()
+        guard !shelf.isEmpty, shelf.count <= source.count,
+              !source.contains("."), !source.contains(".."),
+              zip(source.suffix(shelf.count),shelf).allSatisfy({ !$0.0.isEmpty && $0.0 == $0.1.removingPercentEncoding })
+        else { return nil }
+        return parts.url
+    }
     var reference: DocumentAskReference? { url.map { .file(path: path, url: $0) } }
 }
 enum DocViewerCacheIdentity {
@@ -60,42 +75,84 @@ enum DocViewerTransfer {
     }
 
 }
+// A Quick Look coordinator can outlive its SwiftUI view. The last owner
+// releases just this preview, independently of any activity-sheet copy.
+final class DocViewerPreview:Sendable {
+    let url:URL
+    init(_ url:URL) { self.url = url }
+    deinit {
+        let file = url
+        Task { await DocViewerTransfer.removeTemporaryShare(file) }
+    }
+}
 @MainActor @Observable final class DocViewerModel {
     let target: DocViewerTarget
     private(set) var markdown: DocMarkdownDocument?
     private(set) var text: String?
     private(set) var lines: [CodeViewerLine] = []
     private(set) var data: Data?
-    private(set) var localURL: URL?
+    private(set) var preview:DocViewerPreview?
+    var localURL:URL? { preview?.url }
     private(set) var failure: String?
     private(set) var truncated = false
-    private(set) var masked = false
+    let masked:Bool
+    private(set) var redacted = false
+    var protectionNotice:String? {
+        guard masked else { return nil }
+        return redacted ? "鍵らしいので伏せています" : "鍵らしい名前のため共有できません。"
+    }
+    var canShare:Bool { !masked && data != nil }
     private(set) var loading = false
+    @ObservationIgnored private var preparationPending = false
+    @ObservationIgnored private var waiting:[CheckedContinuation<Void,Never>] = []
     private(set) var cannotDecode = false
-    init(_ target: DocViewerTarget) { self.target = target }
+    init(_ target: DocViewerTarget) { self.target = target; masked = DocText.secretFile(target.path) }
+    func loadIfNeeded(using transfer:URLSession = DocViewerTransfer.session) async {
+        guard target.webURL == nil, loading || data == nil || preparationPending else { return }
+        await load(using:transfer)
+    }
     func load(using transfer:URLSession = DocViewerTransfer.session) async {
-        guard !loading else { return }; loading = true; failure = nil
-        defer { loading = false }
+        // Skill pages refresh on a later visit, but overlapping appearances
+        // share the in-flight work and resume any interrupted preparation.
+        while loading {
+            await withCheckedContinuation { waiting.append($0) }
+            guard !Task.isCancelled, data == nil || preparationPending else { return }
+        }
+        guard !Task.isCancelled else { return }
+        loading = true; failure = nil
+        defer {
+            loading = false
+            for waiter in waiting { waiter.resume() }
+            waiting.removeAll()
+        }
         do {
-            guard let url = target.url else { throw ClientError.invalidResponse }
-            let (bytes, response) = try await DocViewerTransfer.get(url,using:transfer)
-            guard response.statusCode == 200 else { failure = FileFault.message(bytes, status: response.statusCode); return }
-            guard bytes.count <= FileOpen.sizeLimit else { failure = "大きすぎて開けません（上限 \(FileOpen.size(FileOpen.sizeLimit))）。"; return }
-            localURL = nil; cannotDecode = false
-            data = bytes
+            let bytes:Data
+            if preparationPending, let data { bytes = data }
+            else {
+                guard let url = target.url else { throw ClientError.invalidResponse }
+                let (received, response) = try await DocViewerTransfer.get(url,using:transfer)
+                guard response.statusCode == 200 else { failure = FileFault.message(received, status: response.statusCode); return }
+                guard received.count <= FileOpen.sizeLimit else { failure = "大きすぎて開けません（上限 \(FileOpen.size(FileOpen.sizeLimit))）。"; return }
+                preview = nil; cannotDecode = false; redacted = false
+                bytes = received; data = received
+            }
             if target.kind == .markdown { DocViewerMetrics.shared.received() }
             if [.markdown,.text,.html].contains(target.kind) || (target.kind == .binary && DocText.textExtensions.contains(DocText.suffix(target.path)) && bytes.count <= 2 * 1024 * 1024) {
-                let path = target.path
-                let prepared = await Task.detached(priority: .userInitiated) { () -> (String?, Bool, Bool) in
-                    guard var source = DocText.decode(bytes) else { return (nil,false,false) }
-                    let masked = DocText.secretFile(path)
-                    if masked { source = DocText.maskPreviewSecrets(source) }
-                    let limited = DocText.limited(source)
-                    return (limited.text, limited.truncated, masked)
+                let path = target.path, masked = self.masked
+                let prepared = await Task.detached(priority: .userInitiated) { () -> (text:String?, truncated:Bool, redacted:Bool) in
+                    guard let source = DocText.decode(bytes) else { return (nil,false,false) }
+                    let preview = masked ? DocText.maskPreviewSecrets(source) : source
+                    let limited = DocText.limited(preview)
+                    let changed = masked && preview != source && (!limited.truncated || limited.text != DocText.limited(source).text)
+                    return (limited.text, limited.truncated, changed)
                 }.value
-                guard !Task.isCancelled else { return }
-                truncated = prepared.1; masked = prepared.2
-                guard let source = prepared.0 else { cannotDecode = true; failure = "文字として読めませんでした"; localURL = try await DocViewerTransfer.save(bytes,name: target.title); return }
+                guard !Task.isCancelled else { preparationPending = true; return }
+                preparationPending = false; truncated = prepared.truncated; redacted = prepared.redacted
+                guard let source = prepared.text else {
+                    cannotDecode = true; failure = "文字として読めませんでした"
+                    if !masked { preview = DocViewerPreview(try await DocViewerTransfer.save(bytes,name:target.title)) }
+                    return
+                }
                 text = source
                 if target.kind == .markdown {
                     let target = self.target
@@ -104,7 +161,10 @@ enum DocViewerTransfer {
                 } else if target.kind != .html {
                     lines = await Task.detached(priority: .userInitiated) { CodeViewerSyntax.lines(source, extension: DocText.suffix(path)) }.value
                 }
-            } else { localURL = try await DocViewerTransfer.save(bytes,name: target.title) }
+            } else if masked && target.kind == .binary { failure = FileFault.protectedBinary }
+            else if target.kind != .image && target.kind != .pdf {
+                preview = DocViewerPreview(try await DocViewerTransfer.save(bytes,name:target.title))
+            }
         } catch {
             if !Task.isCancelled { failure = "読めませんでした。" + error.localizedDescription }
         }
@@ -117,7 +177,7 @@ enum DocViewerTransfer {
         }.value
     }
     func share() async throws -> URL {
-        guard let data else { throw ClientError.invalidResponse }
+        guard canShare, let data else { throw ClientError.invalidResponse }
         // Keep the QuickLook preview's file alive; each share owns its own copy.
         return try await DocViewerTransfer.save(data,name:target.title)
     }

@@ -67,7 +67,7 @@ struct HermesClient: Sendable {
     /// so the answer can never settle a different one queued behind it.
     func approve(turnID: String, requestID: String, choice: String) async throws -> HermesApprovalAnswer {
         try await write("hermes/turn/\(escaped(turnID))/approval",
-                        body: ["requestId": requestID, "choice": choice])
+                        data: JSONSerialization.data(withJSONObject: ["requestId": requestID, "choice": choice]))
     }
 
     /// Start a new conversation in the home chat. What typing into the room list
@@ -75,28 +75,34 @@ struct HermesClient: Sendable {
     /// The server makes the room and runs its first turn; the answer carries the new
     /// room's id alongside the turn to follow.
     func startRoom(text: String, images: [String] = []) async throws -> HermesTurnStart {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !images.isEmpty else { throw HermesError.emptyMessage }
-        guard images.count <= 4 else { throw HermesError.tooManyImages }
-        var body: [String: Any] = [:]
-        if !trimmed.isEmpty { body["text"] = trimmed }
-        if !images.isEmpty { body["images"] = images }
-        return try await write("hermes/threads", body: body)
+        try await write("hermes/threads", message: Message(text: text, images: images))
     }
 
     func send(_ roomID: String, text: String, images: [String] = []) async throws -> HermesTurnStart {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !images.isEmpty else { throw HermesError.emptyMessage }
-        guard images.count <= 4 else { throw HermesError.tooManyImages }
-        // Mirroring to the Slack DM is asked for in Hermes' own config
-        // (platforms.api_server.extra.mirror_to_origin), not from here: the pocket
-        // server validates this body against exactly {text, images} and answers 400
-        // to anything else, so a mirror flag sent from the phone would break every
-        // message rather than reach Hermes.
-        var body: [String: Any] = [:]
-        if !trimmed.isEmpty { body["text"] = trimmed }
-        if !images.isEmpty { body["images"] = images }
-        return try await write("hermes/thread/\(escaped(roomID))/send", body: body)
+        try await send(roomID, message: Message(text: text, images: images))
+    }
+
+    func send(_ roomID: String, message: Message) async throws -> HermesTurnStart {
+        try await write("hermes/thread/\(escaped(roomID))/send", message: message)
+    }
+
+    /// Validate the exact bytes sent to both the direct server and the relay.
+    struct Message: Sendable {
+        let data: Data
+        let hasImages: Bool
+        init(text: String, images: [String]) throws {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty || !images.isEmpty else { throw HermesError.emptyMessage }
+            guard images.count <= 4 else { throw HermesError.tooManyImages }
+            guard trimmed.unicodeScalars.count <= 8_000 else { throw HermesError.textTooLong }
+            // Mirroring belongs to the server. Only text and images are accepted.
+            var body: [String: Any] = [:]
+            if !trimmed.isEmpty { body["text"] = trimmed }
+            if !images.isEmpty { body["images"] = images }
+            hasImages = !images.isEmpty
+            data = try JSONSerialization.data(withJSONObject: body)
+            guard data.count <= 6 * 1024 * 1024 else { throw HermesError.messageTooLarge }
+        }
     }
 
     /// A transcript row's pictures as URLs this phone can fetch.
@@ -131,10 +137,14 @@ struct HermesClient: Sendable {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    private func write<T: Decodable & Sendable>(_ endpoint: String, body: [String: Any]) async throws -> T {
+    private func write<T: Decodable & Sendable>(_ endpoint: String, message: Message) async throws -> T {
+        try await write(endpoint, data: message.data, hasImages: message.hasImages)
+    }
+
+    private func write<T: Decodable & Sendable>(_ endpoint: String, data: Data, hasImages: Bool = false) async throws -> T {
         var post = try TalkReadClient(base: base).request(endpoint)
         post.httpMethod = "POST"
-        post.httpBody = try JSONSerialization.data(withJSONObject: body)
+        post.httpBody = data
         post.timeoutInterval = 30
         post.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let api = try APIClient(base: base)
@@ -146,8 +156,10 @@ struct HermesClient: Sendable {
             post.setValue("delivered", forHTTPHeaderField: "X-Pocket-Dry-Outcome")
             post.setValue("native-dry-only", forHTTPHeaderField: "X-Pocket-CSRF")
         } else {
-            post.setValue(try await HermesClient.Cache.shared.token(base: base, session: session),
-                          forHTTPHeaderField: "X-Pocket-CSRF")
+            do {
+                post.setValue(try await HermesClient.Cache.shared.token(base: base, session: session),
+                              forHTTPHeaderField: "X-Pocket-CSRF")
+            } catch { throw HermesBeforeSendError(underlying: error) }
         }
         var (data, response) = try await session.data(for: post)
         // A cached token outlives the server's session now and then. That is one
@@ -162,7 +174,7 @@ struct HermesClient: Sendable {
         }
         try check(response, data)
         Logger(subsystem: "dev.miyazaki.pocket", category: "Hermes")
-            .info("hermes_write endpoint=\(endpoint.split(separator: "/").last.map(String.init) ?? "", privacy: .public) images=\(body["images"] != nil, privacy: .public)")
+            .info("hermes_write endpoint=\(endpoint.split(separator: "/").last.map(String.init) ?? "", privacy: .public) images=\(hasImages, privacy: .public)")
         return try JSONDecoder().decode(T.self, from: data)
     }
 

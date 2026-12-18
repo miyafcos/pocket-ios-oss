@@ -109,10 +109,13 @@ struct DocCodeSnippet: View {
 struct DocFrontMatterPanel: View {
     let document: FrontMatterDocument
     var body: some View {
-        if document.failure != nil {
-            VStack(alignment:.leading,spacing:8) {
+        if let failure = document.failure {
+            LazyVStack(alignment:.leading,spacing:4) {
                 Text("先頭の設定を読めませんでした").foregroundStyle(.orange)
-                Text(document.raw ?? "").font(.system(.caption,design:.monospaced)).textSelection(.enabled)
+                Text(failure).font(.caption).foregroundStyle(.secondary)
+                ForEach(document.rawLines.indices,id:\.self) { index in
+                    Text(document.rawLines[index]).font(.system(.caption,design:.monospaced)).textSelection(.enabled)
+                }
             }.padding(14).background(.orange.opacity(0.08),in:RoundedRectangle(cornerRadius:14))
         } else if document.raw != nil {
             DisclosureGroup("先頭の設定") {

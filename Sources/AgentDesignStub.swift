@@ -176,7 +176,13 @@ enum AgentDesignStub {
             let id = query.first { $0.name == "id" }?.value ?? ""
             let envelope = folder == home ? reference : makeEnvelope(folder:folder)
             guard let item = envelope.catalog?.items.first(where: { $0.id == id }), item.canRead else { return failure("documentMissing",404) }
-            let markdown = "# Sample design\n\nPublic synthetic document.\n\n- Read the instructions.\n- Verify the result.\n"
+            let prefix = switch TalkLaunch.argument("-PocketStubDesignFront") {
+            case "open": "---\nmissing colon\n"
+            case "invalid": "---\nmissing colon\n---\n"
+            case "valid": "---\nname: sample\n---\n"
+            default: ""
+            }
+            let markdown = prefix + "# Sample design\n\nPublic synthetic document.\n\n- Read the instructions.\n- Verify the result.\n"
             return json(AgentDesignDocument(id:id,body:markdown,fields:[],size:item.size,status:"present"))
         }
         guard request.httpMethod == "POST" else { return failure("notFound",404) }
@@ -193,12 +199,17 @@ enum AgentDesignStub {
         }
         if url.path.hasSuffix("/close") {
             let mode = TalkLaunch.argument("-PocketStubAgentDesignClose") ?? "ok"
-            if mode != "ok" { return failure(mode,mode == "closedBroken" ? 409 : 400) }
+            let delay = TalkLaunch.argument("-PocketStubAgentDesignCloseDelay").flatMap(Double.init)
+            if mode != "ok" {
+                let reply = failure(mode,mode == "closedBroken" ? 409 : 400)
+                return (reply.0,reply.1,delay ?? reply.2)
+            }
             guard AgentDesignModel.validReason(body["reason"] as? String ?? "") != nil else { return failure("reasonInvalid") }
             guard body["workFolder"] as? String == folder else { return failure("workFolderMismatch") }
             guard let id = body["findingId"] as? String, reference.catalog?.findings.contains(where: { $0.id == id }) == true else { return failure("findingUnknown") }
             let count = state.withLock { s in s.closed[folder,default:[]].insert(id); return s.closed[folder,default:[]].count + 1 }
-            return json(AgentDesignClosure(closedCount:count,closedRevision:count))
+            let reply = json(AgentDesignClosure(closedCount:count,closedRevision:count))
+            return (reply.0,reply.1,delay ?? reply.2)
         }
         return failure("notFound",404)
     }

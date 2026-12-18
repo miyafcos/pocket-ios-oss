@@ -10,13 +10,17 @@ With Python and Pillow available, generate into a **new** directory:
 python scripts/generate_public_assets.py new-asset-output
 ```
 
-The command creates eighteen PNGs and refuses to overwrite an existing directory. It does not modify the asset catalog or automatically install any dependency.
+The command creates nineteen PNGs and refuses to overwrite an existing directory. It does not modify the asset catalog or automatically install any dependency.
 
 - Twelve template images (`AgentClaude`, `AgentCodex`, `AgentGrok`, `AgentUnknown`, at three scales) reproduce the project's original drawing functions. Their pixels were matched in full to the included assets. These are simple drawn burst, hexagon, crossed-stroke and dot symbols, not imported vendor artwork.
-- Three app images (`AppClaude`, `AppCodex`, `AppHybrid`) use independent generic terminal geometry created for this public snapshot. The old images are not distributed.
+- Four app images (`AppClaude`, `AppCodex`, `AppHybrid`, `AppAntigravity`) use independent generic terminal geometry created for this public snapshot. The old images and the vector vendor marks used by the private app after October 2026 are not distributed. `AppAntigravity` was added on 2026-12-18 in the same style; the other eighteen generated PNGs were compared by decoded RGBA with the included assets and matched in full.
 - Three `HarnessAvatar` images use independently drawn robot geometry, not Hermes artwork.
 
 Pillow and image-codec versions can change compressed bytes; compare decoded RGBA pixels as well as dimensions rather than relying only on PNG file hashes.
+
+## Not distributed
+
+The private app also contains three PC screen-capture sample images used only by its desk stub (`DeskCapture*.png`). Their origin as images could not be confirmed, so they are omitted; the stub answers with an error when they are missing. No screenshot, vendor logo or vector mark of unconfirmed origin is included.
 
 ## Custom symbol
 
